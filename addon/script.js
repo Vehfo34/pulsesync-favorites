@@ -11,7 +11,7 @@ var observer = null;
 var scanTimer = null;
 var warnCount = 0;
 var state = {
-  uid: null, token: null, kind: null, revision: 0, ids: {}, order: [], truncated: false,
+  uid: null, token: null, kind: null, revision: 0, ids: {}, order: [], truncated: false, trackCount: 0, cover: null, meta: {}, favBlockBusy: false, title: PLAYLIST_TITLE,
   currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0
 };
 
@@ -102,6 +102,9 @@ async function reloadPlaylist(silent) {
     state.order = order;
     state.ids = ids;
     state.lastReload = Date.now();
+    state.trackCount = typeof r.trackCount === 'number' ? r.trackCount : order.length;
+    state.cover = (r.cover && r.cover.uri) ? String(r.cover.uri) : (r.ogImage ? String(r.ogImage) : state.cover);
+    if (r.title) state.title = String(r.title);
     if (!silent) paintAll();
     return true;
   } catch (e) { warn('reloadPlaylist', e); return false; }
@@ -188,6 +191,7 @@ async function toggle(trackId) {
     state.lockId = null;
     delete state.busy[id];
     paintAll();
+    ensureCollectionBlock();
   }
 }
 function isSaved(trackId) {
@@ -395,6 +399,7 @@ function scan() {
     ensureDesktopBarStar();
     ensureVibeBarStar();
     ensureRowStars();
+    ensureCollectionBlock();
   } catch (e) { warn('scan', e); }
 }
 function scheduleScan() {
@@ -480,3 +485,206 @@ var definition = Object.freeze({
 });
 window.__PULSESYNC_ADDON_QUEUE__ = window.__PULSESYNC_ADDON_QUEUE__ || [];
 window.__PULSESYNC_ADDON_QUEUE__.push(function () { return definition; });
+/* ---------------- collection block: «Избранное» ---------------- */
+var FAV_HREF = '/playlists?playlistUuid=' + PLAYLIST_UUID;
+function isCollectionPage() {
+  return location.pathname === '/collection' || location.pathname.indexOf('/collection/') === 0;
+}
+function pluralTracks(n) {
+  var m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return 'трек';
+  if (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20)) return 'трека';
+  return 'треков';
+}
+function coverSrc(uri, size) {
+  if (!uri) return '';
+  return 'https://' + String(uri).replace('%%', size || '200x200');
+}
+function fmtDuration(ms) {
+  var total = Math.round((Number(ms) || 0) / 1000);
+  var m = Math.floor(total / 60), s = total % 60;
+  return m + ':' + (s < 10 ? '0' + s : s);
+}
+function openPlaylistPage() {
+  try {
+    if (api && api.router && typeof api.router.navigate === 'function') { api.router.navigate(FAV_HREF); return; }
+  } catch (e) { warn('openPlaylistPage router', e); }
+  try {
+    var r = window.next && window.next.router;
+    if (r && typeof r.push === 'function') { r.push(FAV_HREF); return; }
+  } catch (e1) { warn('openPlaylistPage next', e1); }
+  try {
+    var links = document.querySelectorAll('a[href]');
+    for (var i = 0; i < links.length; i++) {
+      var a = links[i];
+      if (a.closest && a.closest('#psfav-collection')) continue;
+      var href = a.getAttribute('href') || '';
+      if (href.indexOf(PLAYLIST_UUID) < 0) continue;
+      a.click();
+      return;
+    }
+  } catch (e2) { warn('openPlaylistPage link', e2); }
+  try { window.location.href = FAV_HREF; } catch (e3) {}
+}
+async function fetchTracksMeta(ids) {
+  if (!ids.length) return [];
+  try {
+    var res = await apiFetch('/tracks?trackIds=' + encodeURIComponent(ids.join(',')));
+    if (!res.ok) return [];
+    var json = await res.json();
+    return (json && json.result) || [];
+  } catch (e) { warn('fetchTracksMeta', e); return []; }
+}
+function fillRow(row, t) {
+  var title = t.title || 'Трек';
+  var artists = t.artists || [];
+  var names = artists.map(function (a) { return a && a.name; }).filter(Boolean).join(', ');
+  row.setAttribute('data-pulsesync-track-id', String(t.id));
+  row.setAttribute('aria-label', (names ? names + ' ' : '') + title);
+  var coverImg = row.querySelector('[data-test-id="PLAY_BUTTON_WITH_COVER"] img');
+  if (coverImg) {
+    var src = coverSrc(t.coverUri, '200x200');
+    if (src) {
+      coverImg.setAttribute('src', src);
+      coverImg.setAttribute('srcset', src + ' 1x, ' + coverSrc(t.coverUri, '400x400') + ' 2x');
+    }
+    coverImg.setAttribute('alt', 'Трек ' + title);
+  }
+  var titleLink = row.querySelector('[data-test-id="TRACK_TITLE"]');
+  if (titleLink) {
+    var album = (t.albums && t.albums[0]) || null;
+    titleLink.setAttribute('aria-label', 'Трек ' + title + ' ');
+    titleLink.setAttribute('href', album && album.id ? '/album/track?albumId=' + album.id + '&trackId=' + t.id : '/track/' + t.id);
+    var titleSpan = titleLink.querySelector('span');
+    if (titleSpan) titleSpan.textContent = title;
+  }
+  var artistsBox = row.querySelector('[class*="SeparatedArtists_root"]');
+  if (artistsBox) {
+    artistsBox.textContent = '';
+    artists.forEach(function (a, i) {
+      if (i) artistsBox.appendChild(document.createTextNode(', '));
+      var link = document.createElement('a');
+      link.className = 'buOTZq_TKQOVyjMLrXvB Meta_text__Y5uYH Meta_link__IFDBA';
+      link.setAttribute('target', '_self');
+      link.setAttribute('rel', '');
+      link.setAttribute('href', '/artist?artistId=' + a.id);
+      link.setAttribute('aria-label', 'Артист ' + a.name);
+      link.setAttribute('data-test-id', 'SEPARATED_ARTIST_TITLE');
+      var span = document.createElement('span');
+      span.className = '_MWOVuZRvUQdXKTMcOPx Z_WIr2W8JU4MPQek3hgR _3_Mxw7Si7j2g4kWjlpR Meta_text__Y5uYH Meta_artistCaption__JESZi';
+      span.textContent = a.name;
+      link.appendChild(span);
+      artistsBox.appendChild(link);
+    });
+  }
+  var duration = row.querySelector('[data-test-id="TRACK_DURATION"]');
+  if (duration) {
+    var secs = Math.round((Number(t.durationMs) || 0) / 1000);
+    duration.setAttribute('aria-label', ' ' + Math.floor(secs / 60) + ' минуты, ' + (secs % 60) + ' секунд.');
+    var inner = duration.querySelector('span[aria-hidden="true"]');
+    if (inner) inner.textContent = fmtDuration(t.durationMs);
+  }
+  var heart = row.querySelector('[data-test-id="LIKE_BUTTON"]');
+  if (heart) {
+    heart.style.pointerEvents = 'none';
+    if (typeof t.liked === 'boolean') {
+      heart.setAttribute('aria-pressed', t.liked ? 'true' : 'false');
+      var use = heart.querySelector('use');
+      if (use) use.setAttribute('xlink:href', '/icons/sprite.svg#' + (t.liked ? 'liked_xxs' : 'like_xxs'));
+    }
+  }
+  row.addEventListener('click', function (ev) {
+    if (ev.target && ev.target.closest && ev.target.closest('[data-psstar="1"]')) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    openPlaylistPage();
+  }, true);
+  return row;
+}
+function buildCollectionSection(template) {
+  var section = template.cloneNode(true);
+  section.id = 'psfav-collection';
+  section.setAttribute('data-test-id', 'PSFAV_COLLECTION_BLOCK');
+  section.removeAttribute('data-intersection-property-id');
+  var controls = section.querySelector('[data-test-id="CAROUSEL_CONTROLS"]');
+  if (controls) controls.style.display = 'none';
+  var heading = section.querySelector('h2');
+  if (heading) { heading.textContent = state.title || PLAYLIST_TITLE; heading.removeAttribute('id'); }
+  var desc = section.querySelector('[data-test-id="BLOCK_HEADER_DESCRIPTION"]');
+  if (desc) desc.removeAttribute('id');
+  var titleLink = section.querySelector('[data-test-id="BLOCK_HEADER_TITLE"]');
+  if (titleLink) {
+    titleLink.setAttribute('href', FAV_HREF);
+    titleLink.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); openPlaylistPage(); }, true);
+  }
+  var ol = section.querySelector('[data-test-id="CAROUSEL_WITH_COLUMNS_BLOCK_CAROUSEL"]');
+  if (ol) ol.removeAttribute('aria-labelledby');
+  return section;
+}
+function fillCollectionSection(section, ids) {
+  var count = typeof state.trackCount === 'number' ? state.trackCount : ids.length;
+  var heading = section.querySelector('h2');
+  if (heading) heading.textContent = state.title || PLAYLIST_TITLE;
+  var titleLink = section.querySelector('[data-test-id="BLOCK_HEADER_TITLE"]');
+  if (titleLink) titleLink.setAttribute('href', FAV_HREF);
+  var desc = section.querySelector('[data-test-id="BLOCK_HEADER_DESCRIPTION"]');
+  if (desc) {
+    var text = count + ' ' + pluralTracks(count);
+    if (desc.textContent !== text) desc.textContent = text;
+    desc.setAttribute('title', text);
+  }
+  var cover = section.querySelector('[data-test-id="BLOCK_HEADER_COVER"]');
+  if (cover && state.cover) {
+    var src = coverSrc(state.cover, '200x200');
+    cover.setAttribute('src', src);
+    cover.setAttribute('srcset', src + ' 1x, ' + coverSrc(state.cover, '400x400') + ' 2x');
+  }
+  var columns = section.querySelectorAll('[data-test-id="CAROUSEL_WITH_COLUMNS_BLOCK_COLUMN"]');
+  var templateRow = section.querySelector('[data-test-id="TRACK_PLAYLIST"]');
+  if (!templateRow || columns.length < 2) return;
+  var rowTemplate = templateRow.cloneNode(true);
+  Array.prototype.forEach.call(columns, function (c) { c.textContent = ''; });
+  var shown = 0;
+  for (var i = 0; i < ids.length && i < 8; i++) {
+    var meta = state.meta[String(ids[i])];
+    if (!meta) continue;
+    var row = fillRow(rowTemplate.cloneNode(true), meta);
+    var col = columns[Math.floor(i / 4)] || columns[0];
+    col.appendChild(row);
+    shown++;
+  }
+  section.setAttribute('data-psfav-count', String(shown));
+}
+async function ensureCollectionBlock() {
+  try {
+    if (!isCollectionPage()) return;
+    if (state.favBlockBusy) { state.favBlockPending = true; return; }
+    var likes = document.querySelector('[data-test-id="COLLECTION_PLAYLIST_WITH_LIKES"]');
+    if (!likes || !likes.parentNode) return;
+    state.favBlockBusy = true;
+    try {
+      if (!state.kind) await resolveKind();
+      if (!state.kind) return;
+      if (!state.order.length && !state.lastReload) await reloadPlaylist(true);
+      var ids = state.order.slice(0, 8);
+      var missing = [];
+      ids.forEach(function (id) { if (!state.meta[String(id)]) missing.push(id); });
+      if (missing.length) {
+        var metas = await fetchTracksMeta(missing);
+        metas.forEach(function (t) { if (t && t.id) state.meta[String(t.id)] = t; });
+      }
+      var section = document.getElementById('psfav-collection');
+      if (!section) {
+        section = buildCollectionSection(likes);
+        likes.parentNode.insertBefore(section, likes.nextSibling);
+      }
+      fillCollectionSection(section, ids);
+    } finally {
+      state.favBlockBusy = false;
+    }
+    if (state.favBlockPending) {
+      state.favBlockPending = false;
+      window.setTimeout(function () { if (active) ensureCollectionBlock(); }, 80);
+    }
+  } catch (e) { warn('ensureCollectionBlock', e); }
+}
