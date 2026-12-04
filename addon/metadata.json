@@ -1,0 +1,35 @@
+{
+    "id": "pulsesync-favorites",
+    "name": "Избранное",
+    "description": "Звезда рядом с лайком в плеере и списках треков: добавляет и убирает трек в плейлисте «Избранное».",
+    "version": "2.1.0",
+    "author": [
+        "lead"
+    ],
+    "type": "web-addon",
+    "image": "",
+    "banner": "",
+    "preview": "",
+    "libraryLogo": "",
+    "css": "script.css",
+    "script": "script.js",
+    "tags": [
+        "UI",
+        "favorites"
+    ],
+    "dependencies": [],
+    "conflictsWith": [],
+    "allowedUrls": [
+        "https://api.music.yandex.net"
+    ],
+    "supportedVersions": [],
+    "requirements": {
+        "minHostApi": 1,
+        "capabilities": [
+            "lifecycle-v1",
+            "async-start-v1"
+        ]
+    },
+    "fromPext": false,
+    "installSource": "local"
+}

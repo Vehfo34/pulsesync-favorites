@@ -1,0 +1,482 @@
+/* PulseSync addon "Избранное": star button that adds/removes the current track in the user's playlist. */
+var PLAYLIST_UUID = '84e5c834-ff22-d020-a657-5aaf1ce5a44e';
+var PLAYLIST_TITLE = 'Избранное';
+var STAR_D = 'M12 2.3l3.05 6.19 6.83 1-4.94 4.82 1.17 6.8L12 17.9l-6.11 3.21 1.17-6.8-4.94-4.82 6.83-1z';
+var SVG_NS = 'http://www.w3.org/2000/svg';
+var API = 'https://api.music.yandex.net';
+var STAR_COLOR = '#ffcc00';
+var api = null;
+var active = false;
+var observer = null;
+var scanTimer = null;
+var warnCount = 0;
+var state = {
+  uid: null, token: null, kind: null, revision: 0, ids: {}, order: [], truncated: false,
+  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0
+};
+
+/* ---------------- helpers ---------------- */
+function warn(where, err) {
+  if (warnCount > 20) return;
+  warnCount++;
+  try { if (api && api.logger && api.logger.warn) api.logger.warn('[psstar] ' + where, err); } catch (e) {}
+}
+function notifyError() {
+  try { if (api && api.notifications && api.notifications.error) api.notifications.error('Не удалось обновить «Избранное»'); } catch (e) {}
+}
+
+/* ---------------- playlist api ---------------- */
+function readCreds() {
+  try {
+    var o = JSON.parse(window.localStorage.getItem('oauth') || 'null');
+    var u = JSON.parse(window.localStorage.getItem('ymUid') || 'null');
+    state.token = o && o.value ? String(o.value) : state.token;
+    state.uid = u && u.value ? String(u.value) : state.uid;
+  } catch (e) {}
+  return !!(state.token && state.uid);
+}
+function apiFetch(path, opts, isRetry) {
+  readCreds();
+  var init = opts || {};
+  var headers = { Authorization: 'OAuth ' + state.token };
+  if (init.headers) Object.keys(init.headers).forEach(function (k) { headers[k] = init.headers[k]; });
+  init.credentials = 'include';
+  init.headers = headers;
+  return window.fetch(API + path, init).then(function (res) {
+    if (res.status !== 401 || isRetry) return res;
+    readCreds();
+    var retryInit = {};
+    Object.keys(init).forEach(function (k) { retryInit[k] = init[k]; });
+    retryInit.headers = { Authorization: 'OAuth ' + state.token };
+    return window.fetch(API + path, retryInit);
+  });
+}
+async function resolveKind(force) {
+  if (state.kind && !force) return state.kind;
+  if (force) state.kind = null;
+  if (!readCreds()) return null;
+  try {
+    var res = await apiFetch('/users/' + state.uid + '/playlists/list');
+    var json = await res.json();
+    var list = (json && json.result) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].playlistUuid === PLAYLIST_UUID) { state.kind = String(list[i].kind); return state.kind; }
+    }
+    for (var j = 0; j < list.length; j++) {
+      var p = list[j];
+      if (!p || !p.title) continue;
+      if (String(p.title).trim() !== PLAYLIST_TITLE) continue;
+      if (p.owner && p.owner.uid && String(p.owner.uid) !== String(state.uid)) continue;
+      state.kind = String(p.kind);
+      warn('playlist resolved by title', p.kind);
+      return state.kind;
+    }
+  } catch (e) { warn('resolveKind', e); }
+  return null;
+}
+async function reloadPlaylist(silent) {
+  try {
+    var kind = await resolveKind();
+    if (!kind) { if (!silent) paintAll(); return false; }
+    var res = await apiFetch('/users/' + state.uid + '/playlists/' + kind);
+    if (res.status === 404) {
+      kind = await resolveKind(true);
+      if (!kind) { state.ids = {}; state.order = []; state.revision = 0; if (!silent) paintAll(); return false; }
+      res = await apiFetch('/users/' + state.uid + '/playlists/' + kind);
+    }
+    if (!res.ok) { warn('reloadPlaylist status', res.status); return false; }
+    var json = null;
+    try { json = await res.json(); } catch (e) { return false; }
+    var r = json && json.result;
+    if (!r) return false;
+    state.revision = r.revision || 0;
+    var order = [];
+    var ids = {};
+    (r.tracks || []).forEach(function (t) {
+      var id = String(t && typeof t === 'object' ? (t.id || '') : t);
+      if (!id) return;
+      order.push(id);
+      ids[id] = true;
+    });
+    state.truncated = typeof r.trackCount === 'number' && r.trackCount > order.length;
+    state.order = order;
+    state.ids = ids;
+    state.lastReload = Date.now();
+    if (!silent) paintAll();
+    return true;
+  } catch (e) { warn('reloadPlaylist', e); return false; }
+}
+async function postDiff(diff, revision) {
+  var kind = await resolveKind();
+  if (!kind) return null;
+  return apiFetch('/users/' + state.uid + '/playlists/' + kind + '/change-relative', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ diff: JSON.stringify(diff), revision: String(revision) })
+  });
+}
+async function applyDiff(buildDiff) {
+  for (var attempt = 0; attempt < 3; attempt++) {
+    var diff = buildDiff();
+    if (!diff) return true;
+    var res = null;
+    try { res = await postDiff(diff, state.revision); } catch (e) { warn('postDiff', e); return false; }
+    if (!res) return false;
+    if (res.status === 412) { await reloadPlaylist(true); continue; }
+    if (!res.ok) { warn('change status', res.status); return false; }
+    return true;
+  }
+  return false;
+}
+function addTrack(id) {
+  return applyDiff(function () {
+    if (state.ids[id]) return null;
+    return [{ op: 'insert', at: state.order.length, tracks: [{ id: id }] }];
+  });
+}
+function removeTrack(id) {
+  return applyDiff(function () {
+    var idx = state.order.indexOf(id);
+    if (idx < 0) return null;
+    return [{ op: 'delete', from: idx, to: idx + 1 }];
+  });
+}
+async function removeDuplicates(id) {
+  for (var guard = 0; guard < 5; guard++) {
+    await reloadPlaylist(true);
+    var indexes = [];
+    for (var i = 0; i < state.order.length; i++) if (state.order[i] === id) indexes.push(i);
+    if (indexes.length <= 1) return true;
+    var last = indexes[indexes.length - 1];
+    var ok = await applyDiff(function () { return [{ op: 'delete', from: last, to: last + 1 }]; });
+    if (!ok) return false;
+  }
+  return false;
+}
+async function toggle(trackId) {
+  if (!trackId) return;
+  var id = String(trackId);
+  if (!/^\d+$/.test(id)) return;
+  if (state.busy[id]) return;
+  state.busy[id] = true;
+  state.lockId = id;
+  try {
+    await reloadPlaylist(true);
+    var wasIn = !!state.ids[id];
+    var want = !wasIn;
+    state.lockValue = want;
+    if (wasIn) delete state.ids[id]; else state.ids[id] = true;
+    paintAll();
+    var retried = false;
+    await (wasIn ? removeTrack(id) : addTrack(id));
+    await reloadPlaylist(true);
+    if (!!state.ids[id] !== want) {
+      retried = true;
+      await (wasIn ? removeTrack(id) : addTrack(id));
+      await reloadPlaylist(true);
+    }
+    if (!!state.ids[id] !== want) {
+      notifyError();
+    } else if (want && (retried || state.truncated)) {
+      await removeDuplicates(id);
+      await reloadPlaylist(true);
+    }
+  } catch (e) {
+    warn('toggle', e);
+    notifyError();
+  } finally {
+    state.lockId = null;
+    delete state.busy[id];
+    paintAll();
+  }
+}
+function isSaved(trackId) {
+  var id = String(trackId);
+  if (state.lockId && state.lockId === id) return state.lockValue;
+  return !!state.ids[id];
+}
+
+/* ---------------- dom ---------------- */
+function starSvg() {
+  var svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '100%');
+  svg.setAttribute('height', '100%');
+  svg.setAttribute('focusable', 'false');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.style.transform = 'scale(1.08)';
+  svg.style.transformOrigin = 'center';
+  var outline = document.createElementNS(SVG_NS, 'path');
+  outline.setAttribute('class', 'psstar-outline');
+  outline.setAttribute('d', STAR_D);
+  outline.setAttribute('stroke-linejoin', 'round');
+  outline.setAttribute('stroke-linecap', 'round');
+  outline.setAttribute('stroke-width', '1.8');
+  outline.setAttribute('fill', 'none');
+  outline.setAttribute('stroke', 'currentColor');
+  svg.appendChild(outline);
+  var filled = document.createElementNS(SVG_NS, 'path');
+  filled.setAttribute('class', 'psstar-fill');
+  filled.setAttribute('d', STAR_D);
+  filled.setAttribute('stroke-linejoin', 'round');
+  filled.setAttribute('stroke-width', '1.8');
+  filled.setAttribute('fill', 'currentColor');
+  filled.setAttribute('stroke', 'currentColor');
+  filled.style.opacity = '0';
+  svg.appendChild(filled);
+  return svg;
+}
+function paintSvg(btn, on) {
+  if (!btn) return;
+  var want = !!on;
+  if (btn.__psstarOn === want) return;
+  btn.__psstarOn = want;
+  var fillPath = btn.querySelector('.psstar-fill');
+  var outlinePath = btn.querySelector('.psstar-outline');
+  if (fillPath) fillPath.style.opacity = want ? '1' : '0';
+  if (outlinePath) outlinePath.style.opacity = want ? '0' : '1';
+  var label = want ? 'Убрать из избранного' : 'В избранное';
+  btn.setAttribute('data-psstar-active', want ? '1' : '0');
+  btn.setAttribute('aria-pressed', want ? 'true' : 'false');
+  btn.setAttribute('aria-label', label);
+  btn.setAttribute('title', label);
+}
+function syncSpanSize(btn, template) {
+  if (!btn || !template) return;
+  var span = btn.querySelector('span');
+  var templateSpan = template.querySelector('span');
+  if (!span || !templateSpan) return;
+  var r = templateSpan.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  var w = Math.round(r.width);
+  var h = Math.round(r.height);
+  if (span.__psstarW === w && span.__psstarH === h) return;
+  span.__psstarW = w;
+  span.__psstarH = h;
+  span.style.width = w + 'px';
+  span.style.height = h + 'px';
+}
+function makeStar(template) {
+  var btn = template.cloneNode(false);
+  btn.setAttribute('data-psstar', '1');
+  btn.removeAttribute('data-test-id');
+  btn.removeAttribute('disabled');
+  btn.removeAttribute('aria-disabled');
+  btn.removeAttribute('aria-haspopup');
+  btn.removeAttribute('aria-expanded');
+  btn.removeAttribute('aria-controls');
+  btn.removeAttribute('data-state');
+  btn.setAttribute('type', 'button');
+  btn.style.color = STAR_COLOR;
+  var span = document.createElement('span');
+  var templateSpan = template.querySelector('span');
+  if (templateSpan && templateSpan.getAttribute('class')) span.setAttribute('class', templateSpan.getAttribute('class'));
+  span.appendChild(starSvg());
+  btn.appendChild(span);
+  syncSpanSize(btn, template);
+  btn.addEventListener('click', function (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    var id = btn.getAttribute('data-psstar-track');
+    if (id) toggle(id);
+  });
+  paintSvg(btn, false);
+  return btn;
+}
+function placeStar(container, star, anchor, wantRight) {
+  if (!container || !anchor || !anchor.parentNode) return;
+  var insertAfter = function () {
+    if (anchor.nextSibling !== star) container.insertBefore(star, anchor.nextSibling);
+  };
+  var insertBefore = function () {
+    if (anchor.previousSibling !== star) container.insertBefore(star, anchor);
+  };
+  var check = function () {
+    try {
+      var s = star.getBoundingClientRect();
+      var a = anchor.getBoundingClientRect();
+      if (!s.width || !a.width) return null;
+      return (s.left >= a.left) === !!wantRight;
+    } catch (e) { return null; }
+  };
+  insertAfter();
+  if (check() === false) insertBefore();
+  if (check() === false) insertAfter();
+}
+function trackIdFromLink(root) {
+  var links = root.querySelectorAll('a[href]');
+  for (var i = 0; i < links.length; i++) {
+    var m = /[?&]trackId=(\d+)/.exec(links[i].getAttribute('href') || '');
+    if (m) return m[1];
+  }
+  return null;
+}
+function currentTrackId(bar, btn) {
+  if (state.currentId) return state.currentId;
+  var id = trackIdFromLink(bar);
+  if (id) return id;
+  id = btn.getAttribute('data-psstar-track');
+  if (id) return id;
+  if (Date.now() - state.lastProbe > 3000) {
+    state.lastProbe = Date.now();
+    try {
+      var t = api && api.client && api.client.getCurrentTrack ? api.client.getCurrentTrack() : null;
+      if (t && typeof t.then === 'function') {
+        t.then(function (track) {
+          if (track && track.id) { state.currentId = String(track.id); scheduleScan(); }
+        }).catch(function () {});
+      } else if (t && t.id) {
+        state.currentId = String(t.id);
+        return state.currentId;
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+function updateBarStar(bar, star, template) {
+  syncSpanSize(star, template);
+  var id = currentTrackId(bar, star);
+  if (id) star.setAttribute('data-psstar-track', id);
+  else star.removeAttribute('data-psstar-track');
+  paintSvg(star, id ? isSaved(id) : false);
+}
+function ensureDesktopBarStar() {
+  var bar = document.querySelector('[data-test-id="PLAYERBAR_DESKTOP"]');
+  if (!bar) return;
+  var like = bar.querySelector('[data-test-id="LIKE_BUTTON"]');
+  if (!like || !like.parentNode) return;
+  var star = bar.querySelector('[data-psstar="1"]');
+  if (!star) {
+    star = makeStar(like);
+    placeStar(like.parentNode, star, like, true);
+  }
+  updateBarStar(bar, star, like);
+}
+function ensureVibeBarStar() {
+  var bar = document.querySelector('[data-test-id="VIBE_PLAYERBAR"]');
+  if (!bar) return;
+  var cast = bar.querySelector('button[aria-label="Выбор устройства"]');
+  var like = bar.querySelector('[data-test-id="LIKE_BUTTON"]');
+  if (!cast || !cast.parentNode) return;
+  var holder = cast.parentNode;
+  var star = holder.querySelector('[data-psstar="1"]');
+  if (!star) {
+    star = makeStar(like || cast);
+    holder.insertBefore(star, cast);
+  }
+  cast.style.display = 'none';
+  updateBarStar(bar, star, like || cast);
+}
+function ensureRowStars() {
+  var rows = document.querySelectorAll('[data-test-id="TRACK_PLAYLIST"]');
+  Array.prototype.forEach.call(rows, function (row) {
+    var id = row.getAttribute('data-pulsesync-track-id');
+    if (!id || !/^\d+$/.test(String(id))) return;
+    var like = row.querySelector('[data-test-id="LIKE_BUTTON"]');
+    if (!like || !like.parentNode) return;
+    var star = row.querySelector('[data-psstar="1"]');
+    if (!star) {
+      star = makeStar(like);
+      placeStar(like.parentNode, star, like, false);
+    }
+    syncSpanSize(star, like);
+    star.setAttribute('data-psstar-track', String(id));
+    paintSvg(star, isSaved(id));
+  });
+}
+function paintAll() {
+  Array.prototype.forEach.call(document.querySelectorAll('[data-psstar="1"]'), function (btn) {
+    var id = btn.getAttribute('data-psstar-track');
+    paintSvg(btn, id ? isSaved(id) : false);
+  });
+}
+function scan() {
+  try {
+    ensureDesktopBarStar();
+    ensureVibeBarStar();
+    ensureRowStars();
+  } catch (e) { warn('scan', e); }
+}
+function scheduleScan() {
+  if (!active || scanTimer) return;
+  scanTimer = window.setTimeout(function () { scanTimer = null; if (active) scan(); }, 250);
+}
+function cleanOldKeys() {
+  try {
+    var kill = [];
+    for (var i = 0; i < window.localStorage.length; i++) {
+      var k = window.localStorage.key(i);
+      if (!k) continue;
+      if (k.indexOf('pulsesync:addon-storage:"pulsesync-favorites-dev":') === 0) kill.push(k);
+      if (k === 'pulsesync:addon-storage:"pulsesync-favorites":favorites.v1') kill.push(k);
+    }
+    kill.forEach(function (k) { window.localStorage.removeItem(k); });
+  } catch (e) {}
+}
+
+/* ---------------- lifecycle ---------------- */
+var definition = Object.freeze({
+  id: 'pulsesync-favorites',
+  name: 'Избранное',
+  apiVersion: 1,
+  activate: async function (a) {
+    api = a;
+    active = true;
+    var staleNav = document.querySelector('[data-test-id="PULSESYNC_NAV_FAVORITES"]');
+    if (staleNav) { var li = staleNav.closest('li'); (li || staleNav).remove(); }
+    cleanOldKeys();
+    readCreds();
+    try { await resolveKind(); } catch (e) {}
+    try { await reloadPlaylist(); } catch (e) {}
+    scan();
+    observer = new MutationObserver(function () { scheduleScan(); });
+    observer.observe(document.body, { childList: true, subtree: true });
+    var scanId = window.setInterval(function () { if (active) scan(); }, 2000);
+    var reloadId = window.setInterval(function () { if (active) reloadPlaylist(); }, 30000);
+    var onResize = function () { scheduleScan(); };
+    var onVisible = function () {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - state.lastReload > 15000) reloadPlaylist();
+      scheduleScan();
+    };
+    window.addEventListener('resize', onResize);
+    document.addEventListener('visibilitychange', onVisible);
+    var offTrack = null;
+    var applyTrack = function (track) {
+      if (track && track.id) state.currentId = String(track.id);
+    };
+    try {
+      var seed = api.client.getCurrentTrack();
+      if (seed && typeof seed.then === 'function') seed.then(applyTrack).catch(function () {});
+      else applyTrack(seed);
+    } catch (e) {}
+    try {
+      offTrack = api.client.onCurrentTrackChange(function (track) { applyTrack(track); scheduleScan(); });
+    } catch (e) {}
+    if (window.localStorage.getItem('psstar-debug') === '1') {
+      window.__psstar = {
+        scan: scan,
+        state: function () { return { kind: state.kind, revision: state.revision, ids: Object.keys(state.ids) }; },
+        reload: reloadPlaylist,
+        toggle: toggle
+      };
+    }
+    return function cleanup() {
+      active = false;
+      if (observer) { observer.disconnect(); observer = null; }
+      if (scanTimer) { window.clearTimeout(scanTimer); scanTimer = null; }
+      window.clearInterval(scanId);
+      window.clearInterval(reloadId);
+      window.removeEventListener('resize', onResize);
+      document.removeEventListener('visibilitychange', onVisible);
+      if (offTrack) offTrack();
+      Array.prototype.forEach.call(document.querySelectorAll('[data-psstar="1"]'), function (b) { b.remove(); });
+      Array.prototype.forEach.call(document.querySelectorAll('[data-test-id="VIBE_PLAYERBAR"] button[aria-label="Выбор устройства"]'), function (c) { c.style.display = ''; });
+      try { delete window.__psstar; } catch (e) { window.__psstar = null; }
+      state.lockId = null;
+      state.busy = {};
+    };
+  }
+});
+window.__PULSESYNC_ADDON_QUEUE__ = window.__PULSESYNC_ADDON_QUEUE__ || [];
+window.__PULSESYNC_ADDON_QUEUE__.push(function () { return definition; });
