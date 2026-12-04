@@ -14,7 +14,7 @@ var sizeGen = 0;
 var warnCount = 0;
 var state = {
   uid: null, token: null, kind: null, revision: 0, ids: {}, order: [], truncated: false, trackCount: 0, cover: null, meta: {}, favBlockBusy: false, title: PLAYLIST_TITLE,
-  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null
+  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null, lastBlockTry: 0, blockRetry: 0, blockRetryTimer: null, warmed: []
 };
 
 /* ---------------- helpers ---------------- */
@@ -108,6 +108,7 @@ async function reloadPlaylist(silent) {
     state.cover = (r.cover && r.cover.uri) ? String(r.cover.uri) : (r.ogImage ? String(r.ogImage) : state.cover);
     if (r.title) state.title = String(r.title);
     if (!silent) paintAll();
+    prefetchBlockMeta();
     return true;
   } catch (e) { warn('reloadPlaylist', e); return false; }
 }
@@ -550,12 +551,18 @@ var definition = Object.freeze({
     state.favRowTemplate = null;
     cleanOldKeys();
     readCreds();
+    loadMetaCache();
     try { await resolveKind(); } catch (e) {}
     try { await reloadPlaylist(); } catch (e) {}
+    prefetchBlockMeta();
     scan();
     observer = new MutationObserver(function (records) {
       for (var i = 0; i < records.length; i++) {
         if (isOurMutation(records[i])) continue;
+        if (isCollectionPage() && !document.getElementById('psfav-collection') && Date.now() - state.lastBlockTry > 40) {
+          state.lastBlockTry = Date.now();
+          ensureCollectionBlock();
+        }
         scheduleScan();
         return;
       }
@@ -600,6 +607,7 @@ var definition = Object.freeze({
       active = false;
       if (observer) { observer.disconnect(); observer = null; }
       if (scanTimer) { window.clearTimeout(scanTimer); scanTimer = null; }
+      if (state.blockRetryTimer) { window.clearTimeout(state.blockRetryTimer); state.blockRetryTimer = null; }
       window.clearInterval(scanId);
       window.clearInterval(reloadId);
       window.removeEventListener('resize', onResize);
@@ -657,6 +665,76 @@ function openPlaylistPage() {
     }
   } catch (e2) { warn('openPlaylistPage link', e2); }
   try { window.location.href = FAV_HREF; } catch (e3) {}
+}
+/* ---- кэш метаданных первых треков: блок заполняется без запроса ---- */
+var META_KEY = 'psstar:meta:v1';
+function metaSlim(t) {
+  if (!t || !t.id) return null;
+  return {
+    id: String(t.id),
+    title: t.title || '',
+    durationMs: t.durationMs || 0,
+    coverUri: t.coverUri || '',
+    liked: !!t.liked,
+    artists: (t.artists || []).map(function (a) { return { id: a && a.id, name: a && a.name }; }),
+    albums: (t.albums || []).map(function (a) { return { id: a && a.id, title: a && a.title }; })
+  };
+}
+function loadMetaCache() {
+  try {
+    var raw = window.localStorage.getItem(META_KEY);
+    if (!raw) return;
+    var obj = JSON.parse(raw);
+    if (!obj || obj.v !== 1 || !obj.items) return;
+    var keys = Object.keys(obj.items);
+    for (var i = 0; i < keys.length; i++) {
+      var m = obj.items[keys[i]];
+      if (m && m.id) state.meta[String(m.id)] = m;
+    }
+  } catch (e) {}
+}
+function saveMetaCache() {
+  try {
+    var items = {};
+    var ids = state.order.slice(0, 8);
+    for (var i = 0; i < ids.length; i++) {
+      var m = state.meta[String(ids[i])];
+      var slim = m ? metaSlim(m) : null;
+      if (slim) items[slim.id] = slim;
+    }
+    window.localStorage.setItem(META_KEY, JSON.stringify({ v: 1, t: Date.now(), items: items }));
+  } catch (e) {}
+}
+function warmCover(uri) {
+  if (!uri) return;
+  try {
+    var img = new Image();
+    img.src = coverSrc(uri, '200x200');
+    state.warmed.push(img);
+    if (state.warmed.length > 12) state.warmed.shift();
+  } catch (e) {}
+}
+/* Тянем метаданные первых треков сразу при старте, чтобы «Коллекция» открывалась готовой. */
+function prefetchBlockMeta(force) {
+  if (!state.order.length) return;
+  var ids = state.order.slice(0, 8);
+  warmCover(state.cover);
+  var missing = [];
+  for (var i = 0; i < ids.length; i++) {
+    if (force || !state.meta[String(ids[i])]) missing.push(ids[i]);
+  }
+  if (!missing.length) {
+    for (var j = 0; j < ids.length; j++) warmCover((state.meta[String(ids[j])] || {}).coverUri);
+    return;
+  }
+  fetchTracksMeta(missing).then(function (metas) {
+    if (!active) return;
+    (metas || []).forEach(function (t) {
+      if (t && t.id) { state.meta[String(t.id)] = metaSlim(t) || t; warmCover(t.coverUri); }
+    });
+    saveMetaCache();
+    if (isCollectionPage()) ensureCollectionBlock();
+  }).catch(function (e) { warn('prefetchBlockMeta', e); });
 }
 async function fetchTracksMeta(ids) {
   if (!ids.length) return [];
@@ -803,6 +881,19 @@ function fillCollectionSection(section, ids) {
   finishStars(sizing);
   section.setAttribute('data-psfav-count', String(shown));
 }
+/* «Коллекция» рисует «Мне нравится» в несколько кадров: пробуем коротко и часто,
+   чтобы наш блок появлялся сразу за ним, а не на следующем двухсекундном скане. */
+function scheduleBlockRetry() {
+  if (!active || state.blockRetryTimer || state.blockRetry >= 12) return;
+  state.blockRetry++;
+  var wait = 40 + state.blockRetry * 25;
+  state.blockRetryTimer = window.setTimeout(function () {
+    state.blockRetryTimer = null;
+    if (!active) return;
+    if (!isCollectionPage()) { state.blockRetry = 0; return; }
+    ensureCollectionBlock();
+  }, wait);
+}
 async function ensureCollectionBlock() {
   try {
     if (!isCollectionPage()) return;
@@ -815,8 +906,10 @@ async function ensureCollectionBlock() {
     if (!likeRow || !likeTitle || !likeCover || !likeCover.getAttribute('src')) {
       var stale = document.getElementById('psfav-collection');
       if (stale) stale.remove();
+      scheduleBlockRetry();
       return;
     }
+    state.blockRetry = 0;
     if (!state.favRowTemplate || !state.favRowTemplate.querySelector('a[data-test-id="TRACK_TITLE"]')) {
       state.favRowTemplate = cleanRowTemplate(likeRow.cloneNode(true));
     }
@@ -837,7 +930,10 @@ async function ensureCollectionBlock() {
       ids.forEach(function (id) { if (!state.meta[String(id)]) missing.push(id); });
       if (missing.length) {
         var metas = await fetchTracksMeta(missing);
-        metas.forEach(function (t) { if (t && t.id) state.meta[String(t.id)] = t; });
+        (metas || []).forEach(function (t) {
+          if (t && t.id) { state.meta[String(t.id)] = metaSlim(t) || t; warmCover(t.coverUri); }
+        });
+        saveMetaCache();
         fillCollectionSection(section, ids);
       }
     } finally {
