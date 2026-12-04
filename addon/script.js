@@ -9,10 +9,12 @@ var api = null;
 var active = false;
 var observer = null;
 var scanTimer = null;
+var lastScanAt = 0;
+var sizeGen = 0;
 var warnCount = 0;
 var state = {
   uid: null, token: null, kind: null, revision: 0, ids: {}, order: [], truncated: false, trackCount: 0, cover: null, meta: {}, favBlockBusy: false, title: PLAYLIST_TITLE,
-  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0
+  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null
 };
 
 /* ---------------- helpers ---------------- */
@@ -245,22 +247,95 @@ function paintSvg(btn, on) {
   btn.setAttribute('aria-label', label);
   btn.setAttribute('title', label);
 }
-function syncSpanSize(btn, template) {
-  if (!btn || !template) return;
-  var span = btn.querySelector('span');
-  var templateSpan = template.querySelector('span');
-  if (!span || !templateSpan) return;
-  var r = templateSpan.getBoundingClientRect();
-  if (!r.width || !r.height) return;
-  var w = Math.round(r.width);
-  var h = Math.round(r.height);
+function applySpanSize(span, w, h) {
+  if (!span || !w || !h) return;
   if (span.__psstarW === w && span.__psstarH === h) return;
   span.__psstarW = w;
   span.__psstarH = h;
   span.style.width = w + 'px';
   span.style.height = h + 'px';
 }
-function makeStar(template) {
+/* Размер нативной кнопки меряем один раз на раскладку и переиспользуем:
+   в обычном скане чтений геометрии нет. */
+function templateSpanSize(templateSpan) {
+  if (!templateSpan) return null;
+  var cached = templateSpan.__psstarMeasure;
+  if (cached && cached.gen === sizeGen) return cached;
+  var r = templateSpan.getBoundingClientRect();
+  if (!r.width || !r.height) return null;
+  var rec = { gen: sizeGen, w: Math.round(r.width), h: Math.round(r.height) };
+  templateSpan.__psstarMeasure = rec;
+  return rec;
+}
+function syncSpanSize(btn, template) {
+  if (!btn || !template) return;
+  var span = btn.querySelector('span');
+  if (!span) return;
+  var size = templateSpanSize(template.querySelector('span'));
+  if (size) applySpanSize(span, size.w, size.h);
+}
+function cleanRowTemplate(row) {
+  if (!row) return row;
+  Array.prototype.forEach.call(row.querySelectorAll('[data-psstar="1"]'), function (s) {
+    try { s.remove(); } catch (e) {}
+  });
+  try { delete row.__psstarStar; } catch (e) { row.__psstarStar = null; }
+  return row;
+}
+function reorderStar(rec) {
+  var star = rec.star, anchor = rec.anchor;
+  if (!star || !anchor || !anchor.parentNode) return;
+  if (star.nextSibling !== anchor) anchor.parentNode.insertBefore(star, anchor.nextSibling);
+}
+/* Положение «слева от сердца» определяем один раз за сессию по первой
+   измеримой паре: дальше порядок задаётся без чтения геометрии. */
+function fixStarOrder(list) {
+  if (state.rowStarRight === false) return;
+  if (state.rowStarRight === true) {
+    for (var k = 0; k < list.length; k++) reorderStar(list[k]);
+    return;
+  }
+  for (var i = 0; i < list.length; i++) {
+    var rec = list[i];
+    if (!rec.star.isConnected || !rec.anchor || !rec.anchor.isConnected) continue;
+    var s = rec.star.getBoundingClientRect();
+    var a = rec.anchor.getBoundingClientRect();
+    if (!s.width || !a.width) continue;
+    state.rowStarRight = s.left >= a.left;
+    if (state.rowStarRight) {
+      for (var j = 0; j < list.length; j++) reorderStar(list[j]);
+    }
+    return;
+  }
+}
+/* Два прохода: сначала все чтения раскладки, потом все записи стилей.
+   Если перемешать — каждая звезда вызывает полный пересчёт раскладки. */
+function finishStars(list, reuseSize) {
+  if (!list || !list.length) return;
+  var cached = reuseSize ? state.rowStarSize : null;
+  var sizes = null;
+  if (!cached) {
+    sizes = new Array(list.length);
+    for (var i = 0; i < list.length; i++) {
+      var ts = list[i].templateSpan;
+      var r = ts ? ts.getBoundingClientRect() : null;
+      sizes[i] = r && r.width ? [Math.round(r.width), Math.round(r.height)] : null;
+      if (reuseSize && !cached && sizes[i]) {
+        cached = { w: sizes[i][0], h: sizes[i][1] };
+        state.rowStarSize = cached;
+      }
+    }
+    for (var j = 0; j < list.length; j++) {
+      if (sizes[j]) applySpanSize(list[j].star.firstElementChild, sizes[j][0], sizes[j][1]);
+    }
+  } else {
+    for (var k = 0; k < list.length; k++) {
+      applySpanSize(list[k].star.firstElementChild, cached.w, cached.h);
+    }
+  }
+  fixStarOrder(list);
+}
+function makeStar(template, noMeasure) {
   var btn = template.cloneNode(false);
   btn.setAttribute('data-psstar', '1');
   btn.removeAttribute('data-test-id');
@@ -277,7 +352,10 @@ function makeStar(template) {
   if (templateSpan && templateSpan.getAttribute('class')) span.setAttribute('class', templateSpan.getAttribute('class'));
   span.appendChild(starSvg());
   btn.appendChild(span);
-  syncSpanSize(btn, template);
+  if (!noMeasure) {
+    var size = templateSpanSize(templateSpan);
+    if (size) applySpanSize(span, size.w, size.h);
+  }
   btn.addEventListener('click', function (ev) {
     ev.preventDefault();
     ev.stopPropagation();
@@ -340,8 +418,9 @@ function currentTrackId(bar, btn) {
 function updateBarStar(bar, star, template) {
   syncSpanSize(star, template);
   var id = currentTrackId(bar, star);
-  if (id) star.setAttribute('data-psstar-track', id);
-  else star.removeAttribute('data-psstar-track');
+  var prev = star.getAttribute('data-psstar-track');
+  if (id) { if (prev !== id) star.setAttribute('data-psstar-track', id); }
+  else if (prev !== null) star.removeAttribute('data-psstar-track');
   paintSvg(star, id ? isSaved(id) : false);
 }
 function ensureDesktopBarStar() {
@@ -368,25 +447,34 @@ function ensureVibeBarStar() {
     star = makeStar(like || cast);
     holder.insertBefore(star, cast);
   }
-  cast.style.display = 'none';
+  if (cast.style.display !== 'none') cast.style.display = 'none';
   updateBarStar(bar, star, like || cast);
 }
 function ensureRowStars() {
   var rows = document.querySelectorAll('[data-test-id="TRACK_PLAYLIST"]');
-  Array.prototype.forEach.call(rows, function (row) {
+  if (!rows.length) return;
+  var sizing = null;
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
     var id = row.getAttribute('data-pulsesync-track-id');
-    if (!id || !/^\d+$/.test(String(id))) return;
-    var like = row.querySelector('[data-test-id="LIKE_BUTTON"]');
-    if (!like || !like.parentNode) return;
-    var star = row.querySelector('[data-psstar="1"]');
+    if (!id) continue;
+    var code = id.charCodeAt(0);
+    if (code < 48 || code > 57) continue;
+    var star = row.__psstarStar;
+    if (star && !star.isConnected) star = null;
     if (!star) {
-      star = makeStar(like);
-      placeStar(like.parentNode, star, like, false);
+      var like = row.querySelector('[data-test-id="LIKE_BUTTON"]');
+      if (!like || !like.parentNode) continue;
+      star = makeStar(like, true);
+      like.parentNode.insertBefore(star, like);
+      row.__psstarStar = star;
+      if (!sizing) sizing = [];
+      sizing.push({ star: star, anchor: like, templateSpan: like.querySelector('span') });
     }
-    syncSpanSize(star, like);
-    star.setAttribute('data-psstar-track', String(id));
+    if (star.getAttribute('data-psstar-track') !== id) star.setAttribute('data-psstar-track', id);
     paintSvg(star, isSaved(id));
-  });
+  }
+  if (sizing) finishStars(sizing, true);
 }
 function paintAll() {
   Array.prototype.forEach.call(document.querySelectorAll('[data-psstar="1"]'), function (btn) {
@@ -395,6 +483,7 @@ function paintAll() {
   });
 }
 function scan() {
+  lastScanAt = Date.now();
   try {
     ensureDesktopBarStar();
     ensureVibeBarStar();
@@ -402,9 +491,36 @@ function scan() {
     ensureCollectionBlock();
   } catch (e) { warn('scan', e); }
 }
-function scheduleScan() {
+function scheduleScan(delay) {
   if (!active || scanTimer) return;
-  scanTimer = window.setTimeout(function () { scanTimer = null; if (active) scan(); }, 250);
+  var wait = typeof delay === 'number' ? delay : 150;
+  var since = Date.now() - lastScanAt;
+  if (since < 250) wait = Math.max(wait, 250 - since);
+  scanTimer = window.setTimeout(function () {
+    scanTimer = null;
+    if (!active) return;
+    if (document.hidden) { scheduleScan(400); return; }
+    scan();
+  }, wait);
+}
+/* Собственные вставки звёзд не должны запускать новый скан: иначе каждый
+   проход будит следующий и список дёргается при прокрутке. */
+function isOurMutation(rec) {
+  var target = rec.target;
+  if (target && target.nodeType === 1 && target.closest && target.closest('#psfav-collection')) return true;
+  var seen = false;
+  var lists = [rec.addedNodes, rec.removedNodes];
+  for (var l = 0; l < lists.length; l++) {
+    var nodes = lists[l];
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n.nodeType !== 1) return false;
+      var own = n.id === 'psfav-collection' || (n.hasAttribute && n.hasAttribute('data-psstar'));
+      if (!own) return false;
+      seen = true;
+    }
+  }
+  return seen;
 }
 function cleanOldKeys() {
   try {
@@ -429,22 +545,36 @@ var definition = Object.freeze({
     active = true;
     var staleNav = document.querySelector('[data-test-id="PULSESYNC_NAV_FAVORITES"]');
     if (staleNav) { var li = staleNav.closest('li'); (li || staleNav).remove(); }
+    var staleBlock = document.getElementById('psfav-collection');
+    if (staleBlock && staleBlock.parentNode) staleBlock.parentNode.removeChild(staleBlock);
+    state.favRowTemplate = null;
     cleanOldKeys();
     readCreds();
     try { await resolveKind(); } catch (e) {}
     try { await reloadPlaylist(); } catch (e) {}
     scan();
-    observer = new MutationObserver(function () { scheduleScan(); });
+    observer = new MutationObserver(function (records) {
+      for (var i = 0; i < records.length; i++) {
+        if (isOurMutation(records[i])) continue;
+        scheduleScan();
+        return;
+      }
+    });
     observer.observe(document.body, { childList: true, subtree: true });
-    var scanId = window.setInterval(function () { if (active) scan(); }, 2000);
-    var reloadId = window.setInterval(function () { if (active) reloadPlaylist(); }, 30000);
-    var onResize = function () { scheduleScan(); };
+    var scanId = window.setInterval(function () {
+      if (!active || document.hidden) return;
+      scan();
+    }, 2000);
+    var reloadId = window.setInterval(function () { if (active && !document.hidden) reloadPlaylist(); }, 30000);
+    var onResize = function () { sizeGen++; state.rowStarSize = null; state.rowStarRight = null; scheduleScan(); };
     var onVisible = function () {
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - state.lastReload > 15000) reloadPlaylist();
       scheduleScan();
     };
+    var onScroll = function () { scheduleScan(120); };
     window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
     document.addEventListener('visibilitychange', onVisible);
     var offTrack = null;
     var applyTrack = function (track) {
@@ -473,9 +603,11 @@ var definition = Object.freeze({
       window.clearInterval(scanId);
       window.clearInterval(reloadId);
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
       document.removeEventListener('visibilitychange', onVisible);
       if (offTrack) offTrack();
       Array.prototype.forEach.call(document.querySelectorAll('[data-psstar="1"]'), function (b) { b.remove(); });
+      Array.prototype.forEach.call(document.querySelectorAll('[data-test-id="TRACK_PLAYLIST"]'), function (row) { try { delete row.__psstarStar; } catch (e) { row.__psstarStar = null; } });
       Array.prototype.forEach.call(document.querySelectorAll('[data-test-id="VIBE_PLAYERBAR"] button[aria-label="Выбор устройства"]'), function (c) { c.style.display = ''; });
       try { delete window.__psstar; } catch (e) { window.__psstar = null; }
       state.lockId = null;
@@ -535,7 +667,7 @@ async function fetchTracksMeta(ids) {
     return (json && json.result) || [];
   } catch (e) { warn('fetchTracksMeta', e); return []; }
 }
-function fillRow(row, t) {
+function fillRow(row, t, sizing) {
   var title = t.title || 'Трек';
   var artists = t.artists || [];
   var names = artists.map(function (a) { return a && a.name; }).filter(Boolean).join(', ');
@@ -593,6 +725,16 @@ function fillRow(row, t) {
       var use = heart.querySelector('use');
       if (use) use.setAttribute('xlink:href', '/icons/sprite.svg#' + (t.liked ? 'liked_xxs' : 'like_xxs'));
     }
+    var stale = row.querySelector('[data-psstar="1"]');
+    if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+    if (heart.parentNode) {
+      var star = makeStar(heart, true);
+      heart.parentNode.insertBefore(star, heart);
+      star.setAttribute('data-psstar-track', String(t.id));
+      paintSvg(star, isSaved(String(t.id)));
+      row.__psstarStar = star;
+      if (sizing) sizing.push({ star: star, anchor: heart, templateSpan: heart.querySelector('span') });
+    }
   }
   row.addEventListener('click', function (ev) {
     if (ev.target && ev.target.closest && ev.target.closest('[data-psstar="1"]')) return;
@@ -646,17 +788,19 @@ function fillCollectionSection(section, ids) {
   var columns = section.querySelectorAll('[data-test-id="CAROUSEL_WITH_COLUMNS_BLOCK_COLUMN"]');
   var baseRow = state.favRowTemplate;
   if (!baseRow || columns.length < 2) return;
-  var rowTemplate = baseRow.cloneNode(true);
+  var rowTemplate = cleanRowTemplate(baseRow.cloneNode(true));
   Array.prototype.forEach.call(columns, function (c) { c.textContent = ''; });
   var shown = 0;
+  var sizing = [];
   for (var i = 0; i < ids.length && i < 8; i++) {
     var meta = state.meta[String(ids[i])];
     if (!meta) continue;
-    var row = fillRow(rowTemplate.cloneNode(true), meta);
+    var row = fillRow(rowTemplate.cloneNode(true), meta, sizing);
     var col = columns[Math.floor(i / 4)] || columns[0];
     col.appendChild(row);
     shown++;
   }
+  finishStars(sizing);
   section.setAttribute('data-psfav-count', String(shown));
 }
 async function ensureCollectionBlock() {
@@ -673,7 +817,9 @@ async function ensureCollectionBlock() {
       if (stale) stale.remove();
       return;
     }
-    state.favRowTemplate = likeRow.cloneNode(true);
+    if (!state.favRowTemplate || !state.favRowTemplate.querySelector('a[data-test-id="TRACK_TITLE"]')) {
+      state.favRowTemplate = cleanRowTemplate(likeRow.cloneNode(true));
+    }
     state.favBlockBusy = true;
     try {
       var section = document.getElementById('psfav-collection');
