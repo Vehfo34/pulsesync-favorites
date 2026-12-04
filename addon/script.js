@@ -485,6 +485,7 @@ function paintAll() {
 }
 function scan() {
   lastScanAt = Date.now();
+  if (!isCollectionPage()) dropPlaceholder();
   try {
     ensureDesktopBarStar();
     ensureVibeBarStar();
@@ -516,7 +517,7 @@ function isOurMutation(rec) {
     for (var i = 0; i < nodes.length; i++) {
       var n = nodes[i];
       if (n.nodeType !== 1) return false;
-      var own = n.id === 'psfav-collection' || (n.hasAttribute && n.hasAttribute('data-psstar'));
+      var own = n.id === 'psfav-collection' || n.id === 'psfav-placeholder' || (n.hasAttribute && n.hasAttribute('data-psstar'));
       if (!own) return false;
       seen = true;
     }
@@ -561,7 +562,8 @@ var definition = Object.freeze({
         if (isOurMutation(records[i])) continue;
         if (isCollectionPage() && !document.getElementById('psfav-collection') && Date.now() - state.lastBlockTry > 40) {
           state.lastBlockTry = Date.now();
-          ensureCollectionBlock();
+          reserveBlockSpace();
+          scheduleBlockBuild();
         }
         scheduleScan();
         return;
@@ -608,6 +610,8 @@ var definition = Object.freeze({
       if (observer) { observer.disconnect(); observer = null; }
       if (scanTimer) { window.clearTimeout(scanTimer); scanTimer = null; }
       if (state.blockRetryTimer) { window.clearTimeout(state.blockRetryTimer); state.blockRetryTimer = null; }
+      if (blockRaf) { window.cancelAnimationFrame(blockRaf); blockRaf = 0; }
+      dropPlaceholder();
       window.clearInterval(scanId);
       window.clearInterval(reloadId);
       window.removeEventListener('resize', onResize);
@@ -881,6 +885,45 @@ function fillCollectionSection(section, ids) {
   finishStars(sizing);
   section.setAttribute('data-psfav-count', String(shown));
 }
+/* Место под блок резервируем сразу, в том же кадре, где появилась секция «Мне нравится»:
+   иначе следующий блок («Мой 2026») сначала стоит на этом месте, а потом резко уезжает вниз. */
+function reserveBlockSpace() {
+  if (!isCollectionPage()) return null;
+  var section = document.getElementById('psfav-collection');
+  if (section) return section;
+  var ph = document.getElementById('psfav-placeholder');
+  if (ph) { updatePlaceholderHeight(ph); return ph; }
+  var likes = document.querySelector('[data-test-id="COLLECTION_PLAYLIST_WITH_LIKES"]');
+  if (!likes || !likes.parentNode) return null;
+  var el = document.createElement('div');
+  el.id = 'psfav-placeholder';
+  el.setAttribute('aria-hidden', 'true');
+  el.style.pointerEvents = 'none';
+  el.style.overflow = 'hidden';
+  try {
+    var cs = window.getComputedStyle(likes);
+    el.style.marginTop = cs.marginTop;
+    el.style.marginBottom = cs.marginBottom;
+  } catch (e) {}
+  var h = likes.offsetHeight;
+  if (h) el.style.height = h + 'px';
+  likes.parentNode.insertBefore(el, likes.nextSibling);
+  return el;
+}
+function updatePlaceholderHeight(ph) {
+  var el = ph || document.getElementById('psfav-placeholder');
+  if (!el || !el.parentNode) return;
+  var likes = document.querySelector('[data-test-id="COLLECTION_PLAYLIST_WITH_LIKES"]');
+  if (!likes) return;
+  var h = likes.offsetHeight;
+  if (!h) return;
+  var want = h + 'px';
+  if (el.style.height !== want) el.style.height = want;
+}
+function dropPlaceholder() {
+  var ph = document.getElementById('psfav-placeholder');
+  if (ph && ph.parentNode) ph.parentNode.removeChild(ph);
+}
 /* «Коллекция» рисует «Мне нравится» в несколько кадров: пробуем коротко и часто,
    чтобы наш блок появлялся сразу за ним, а не на следующем двухсекундном скане. */
 function scheduleBlockRetry() {
@@ -894,9 +937,22 @@ function scheduleBlockRetry() {
     ensureCollectionBlock();
   }, wait);
 }
+var blockRaf = 0;
+/* Сборку блока делаем после кадра, а не внутри обработчика мутаций: не мешаем
+   приложению дорисовать страницу и не ломаем React-коммит вставкой узлов. */
+function scheduleBlockBuild() {
+  if (!active || blockRaf) return;
+  blockRaf = window.requestAnimationFrame(function () {
+    blockRaf = 0;
+    if (!active) return;
+    if (!isCollectionPage()) return;
+    ensureCollectionBlock();
+  });
+}
 async function ensureCollectionBlock() {
   try {
     if (!isCollectionPage()) return;
+    if (!document.getElementById('psfav-collection')) reserveBlockSpace();
     if (state.favBlockBusy) { state.favBlockPending = true; return; }
     var likes = document.querySelector('[data-test-id="COLLECTION_PLAYLIST_WITH_LIKES"]');
     if (!likes || !likes.parentNode) return;
@@ -919,7 +975,13 @@ async function ensureCollectionBlock() {
       if (section && !section.querySelector('a[data-test-id="TRACK_TITLE"]')) { section.remove(); section = null; }
       if (!section) {
         section = buildCollectionSection(likes);
-        likes.parentNode.insertBefore(section, likes.nextSibling);
+        var ph = document.getElementById('psfav-placeholder');
+        if (ph && ph.parentNode) {
+          ph.parentNode.insertBefore(section, ph);
+          ph.parentNode.removeChild(ph);
+        } else {
+          likes.parentNode.insertBefore(section, likes.nextSibling);
+        }
       }
       if (!state.kind) await resolveKind();
       if (!state.kind) return;
