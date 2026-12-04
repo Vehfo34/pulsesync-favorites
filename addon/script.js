@@ -619,6 +619,9 @@ function buildCollectionSection(template) {
   }
   var ol = section.querySelector('[data-test-id="CAROUSEL_WITH_COLUMNS_BLOCK_CAROUSEL"]');
   if (ol) ol.removeAttribute('aria-labelledby');
+  Array.prototype.forEach.call(section.querySelectorAll('[class*="Skeleton"]'), function (el) {
+    el.className = String(el.className || '').split(' ').filter(function (c) { return c && c.indexOf('Skeleton') !== 0; }).join(' ');
+  });
   return section;
 }
 function fillCollectionSection(section, ids) {
@@ -640,9 +643,9 @@ function fillCollectionSection(section, ids) {
     cover.setAttribute('srcset', src + ' 1x, ' + coverSrc(state.cover, '400x400') + ' 2x');
   }
   var columns = section.querySelectorAll('[data-test-id="CAROUSEL_WITH_COLUMNS_BLOCK_COLUMN"]');
-  var templateRow = section.querySelector('[data-test-id="TRACK_PLAYLIST"]');
-  if (!templateRow || columns.length < 2) return;
-  var rowTemplate = templateRow.cloneNode(true);
+  var baseRow = state.favRowTemplate;
+  if (!baseRow || columns.length < 2) return;
+  var rowTemplate = baseRow.cloneNode(true);
   Array.prototype.forEach.call(columns, function (c) { c.textContent = ''; });
   var shown = 0;
   for (var i = 0; i < ids.length && i < 8; i++) {
@@ -661,6 +664,15 @@ async function ensureCollectionBlock() {
     if (state.favBlockBusy) { state.favBlockPending = true; return; }
     var likes = document.querySelector('[data-test-id="COLLECTION_PLAYLIST_WITH_LIKES"]');
     if (!likes || !likes.parentNode) return;
+    var likeRow = likes.querySelector('[data-test-id="TRACK_PLAYLIST"]');
+    var likeTitle = likeRow ? likeRow.querySelector('a[data-test-id="TRACK_TITLE"]') : null;
+    var likeCover = likes.querySelector('img[data-test-id="BLOCK_HEADER_COVER"]');
+    if (!likeRow || !likeTitle || !likeCover || !likeCover.getAttribute('src')) {
+      var stale = document.getElementById('psfav-collection');
+      if (stale) stale.remove();
+      return;
+    }
+    state.favRowTemplate = likeRow.cloneNode(true);
     state.favBlockBusy = true;
     try {
       if (!state.kind) await resolveKind();
@@ -674,6 +686,7 @@ async function ensureCollectionBlock() {
         metas.forEach(function (t) { if (t && t.id) state.meta[String(t.id)] = t; });
       }
       var section = document.getElementById('psfav-collection');
+      if (section && !section.querySelector('a[data-test-id="TRACK_TITLE"]')) { section.remove(); section = null; }
       if (!section) {
         section = buildCollectionSection(likes);
         likes.parentNode.insertBefore(section, likes.nextSibling);
