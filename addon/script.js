@@ -14,7 +14,8 @@ var sizeGen = 0;
 var warnCount = 0;
 var state = {
   uid: null, token: null, kind: null, revision: 0, ids: {}, order: [], truncated: false, trackCount: 0, cover: null, meta: {}, favBlockBusy: false, title: PLAYLIST_TITLE,
-  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null, lastBlockTry: 0, blockRetry: 0, blockRetryTimer: null, warmed: []
+  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null, lastBlockTry: 0, blockRetry: 0, blockRetryTimer: null, warmed: [],
+  likesIds: {}, likesOrder: [], likesRevision: 0, likesLoadedAt: 0, likesCount: 0, likesTruncated: false
 };
 
 /* ---------------- helpers ---------------- */
@@ -111,6 +112,68 @@ async function reloadPlaylist(silent) {
     prefetchBlockMeta();
     return true;
   } catch (e) { warn('reloadPlaylist', e); return false; }
+}
+/* «Мне нравится» — это обычный плейлист (kind 3). Членство в нём и есть лайк. */
+async function loadLikes(force) {
+  if (!readCreds() || !state.uid) return false;
+  if (!force && state.likesLoadedAt && Date.now() - state.likesLoadedAt < 60000) return true;
+  try {
+    var res = await apiFetch('/users/' + state.uid + '/playlists/3');
+    if (!res.ok) { warn('loadLikes status', res.status); return false; }
+    var json = await res.json();
+    var r = json && json.result;
+    if (!r) return false;
+    state.likesRevision = r.revision || 0;
+    var ids = {}, order = [];
+    (r.tracks || []).forEach(function (t) {
+      var id = String(t && typeof t === 'object' ? (t.id || '') : t);
+      if (!id) return;
+      order.push(id);
+      ids[id] = true;
+    });
+    state.likesOrder = order;
+    state.likesIds = ids;
+    state.likesCount = typeof r.trackCount === 'number' ? r.trackCount : order.length;
+    state.likesTruncated = typeof r.trackCount === 'number' && r.trackCount > order.length;
+    state.likesLoadedAt = Date.now();
+    paintRowHearts();
+    return true;
+  } catch (e) { warn('loadLikes', e); return false; }
+}
+var likeOverrides = {};
+/* Лайк храним локально из /playlists/3. bridge (isTrackLiked) в горячем пути не
+   дёргаем — это межмировые вызовы, они упираются в rate limit PulseSync. */
+function isLikedId(trackId) {
+  var id = String(trackId);
+  if (Object.prototype.hasOwnProperty.call(likeOverrides, id)) return likeOverrides[id];
+  if (!state.likesLoadedAt) return null;
+  return !!state.likesIds[id];
+}
+async function setLikedId(trackId, want) {
+  var id = String(trackId);
+  if (!state.likesLoadedAt) await loadLikes(true);
+  for (var attempt = 0; attempt < 3; attempt++) {
+    var idx = state.likesOrder.indexOf(id);
+    if (want && idx >= 0) return true;
+    if (!want && idx < 0) return true;
+    var diff = want
+      ? [{ op: 'insert', at: state.likesOrder.length, tracks: [{ id: id }] }]
+      : [{ op: 'delete', from: idx, to: idx + 1 }];
+    var res = null;
+    try {
+      res = await apiFetch('/users/' + state.uid + '/playlists/3/change-relative', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ diff: JSON.stringify(diff), revision: String(state.likesRevision) })
+      });
+    } catch (e) { warn('setLikedId', e); return false; }
+    if (res.status === 412) { await loadLikes(true); continue; }
+    if (!res.ok) { warn('setLikedId status', res.status); return false; }
+    await loadLikes(true);
+    var now = !!state.likesIds[id];
+    return now === want;
+  }
+  return false;
 }
 async function postDiff(diff, revision) {
   var kind = await resolveKind();
@@ -275,8 +338,40 @@ function syncSpanSize(btn, template) {
   var size = templateSpanSize(template.querySelector('span'));
   if (size) applySpanSize(span, size.w, size.h);
 }
+function stripPlayingState(row) {
+  if (!row) return row;
+  var nodes = [row].concat(Array.prototype.slice.call(row.querySelectorAll('*')));
+  for (var i = 0; i < nodes.length; i++) {
+    var el = nodes[i];
+    if (!el || el.nodeType !== 1) continue;
+    el.removeAttribute('data-state');
+    el.removeAttribute('data-current');
+    el.removeAttribute('data-playing');
+    if (el.getAttribute && el.getAttribute('aria-current')) el.removeAttribute('aria-current');
+    var cls = el.getAttribute && el.getAttribute('class');
+    if (cls && /playing|paused|current|_active/i.test(cls)) {
+      el.setAttribute('class', cls.split(/\s+/).filter(function (c) { return !/playing|paused|current|_active/i.test(c); }).join(' '));
+    }
+  }
+  Array.prototype.forEach.call(row.querySelectorAll('[class*="playing"], [class*="Playing"]'), function (n) {
+    try { n.remove(); } catch (e) {}
+  });
+  return row;
+}
+function pickTemplateRow(likes) {
+  var rows = likes ? likes.querySelectorAll('[data-test-id="TRACK_PLAYLIST"]') : [];
+  var fallback = rows[0] || null;
+  for (var i = 0; i < rows.length; i++) {
+    var id = rows[i].getAttribute('data-pulsesync-track-id');
+    if (!id) continue;
+    if (state.currentId && String(id) === String(state.currentId)) continue;
+    return rows[i];
+  }
+  return fallback;
+}
 function cleanRowTemplate(row) {
   if (!row) return row;
+  stripPlayingState(row);
   Array.prototype.forEach.call(row.querySelectorAll('[data-psstar="1"]'), function (s) {
     try { s.remove(); } catch (e) {}
   });
@@ -339,6 +434,7 @@ function finishStars(list, reuseSize) {
 function makeStar(template, noMeasure) {
   var btn = template.cloneNode(false);
   btn.setAttribute('data-psstar', '1');
+  btn.removeAttribute('data-psfav-heart');
   btn.removeAttribute('data-test-id');
   btn.removeAttribute('disabled');
   btn.removeAttribute('aria-disabled');
@@ -486,6 +582,7 @@ function paintAll() {
 function scan() {
   lastScanAt = Date.now();
   if (!isCollectionPage()) dropPlaceholder();
+  else if (document.getElementById('psfav-placeholder')) updatePlaceholderHeight();
   try {
     ensureDesktopBarStar();
     ensureVibeBarStar();
@@ -555,6 +652,7 @@ var definition = Object.freeze({
     loadMetaCache();
     try { await resolveKind(); } catch (e) {}
     try { await reloadPlaylist(); } catch (e) {}
+    try { await loadLikes(true); } catch (e) {}
     prefetchBlockMeta();
     scan();
     observer = new MutationObserver(function (records) {
@@ -574,11 +672,16 @@ var definition = Object.freeze({
       if (!active || document.hidden) return;
       scan();
     }, 2000);
-    var reloadId = window.setInterval(function () { if (active && !document.hidden) reloadPlaylist(); }, 30000);
+    var reloadId = window.setInterval(function () {
+      if (!active || document.hidden) return;
+      reloadPlaylist();
+      loadLikes(true);
+    }, 15000);
     var onResize = function () { sizeGen++; state.rowStarSize = null; state.rowStarRight = null; scheduleScan(); };
     var onVisible = function () {
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - state.lastReload > 15000) reloadPlaylist();
+      loadLikes(true);
       scheduleScan();
     };
     var onScroll = function () { scheduleScan(120); };
@@ -596,6 +699,26 @@ var definition = Object.freeze({
     } catch (e) {}
     try {
       offTrack = api.client.onCurrentTrackChange(function (track) { applyTrack(track); scheduleScan(); });
+    } catch (e) {}
+    /* Клик по нативному сердечку (в блоке «Мне нравится» или на странице плейлиста)
+       тоже меняет лайк — перечитываем список и перекрашиваем сердечки в нашем блоке. */
+    var onHeartClick = function (ev) {
+      var t = ev.target;
+      if (!t || !t.closest) return;
+      if (t.closest('[data-psfav-heart="1"]')) return;
+      if (!t.closest('[data-test-id="LIKE_BUTTON"]')) return;
+      window.setTimeout(function () { if (active) loadLikes(true); }, 3000);
+      window.setTimeout(function () { if (active) loadLikes(true); }, 6000);
+    };
+    document.addEventListener('click', onHeartClick, true);
+    var offRoute = null;
+    try {
+      if (api.router && typeof api.router.onChange === 'function') {
+        offRoute = api.router.onChange(function () {
+          loadLikes(true);
+          scheduleScan(0);
+        });
+      }
     } catch (e) {}
     if (window.localStorage.getItem('psstar-debug') === '1') {
       window.__psstar = {
@@ -618,6 +741,8 @@ var definition = Object.freeze({
       window.removeEventListener('scroll', onScroll, true);
       document.removeEventListener('visibilitychange', onVisible);
       if (offTrack) offTrack();
+      if (offRoute) { try { offRoute(); } catch (e) {} }
+      document.removeEventListener('click', onHeartClick, true);
       Array.prototype.forEach.call(document.querySelectorAll('[data-psstar="1"]'), function (b) { b.remove(); });
       Array.prototype.forEach.call(document.querySelectorAll('[data-test-id="TRACK_PLAYLIST"]'), function (row) { try { delete row.__psstarStar; } catch (e) { row.__psstarStar = null; } });
       Array.prototype.forEach.call(document.querySelectorAll('[data-test-id="VIBE_PLAYERBAR"] button[aria-label="Выбор устройства"]'), function (c) { c.style.display = ''; });
@@ -723,21 +848,16 @@ function prefetchBlockMeta(force) {
   if (!state.order.length) return;
   var ids = state.order.slice(0, 8);
   warmCover(state.cover);
-  var missing = [];
-  for (var i = 0; i < ids.length; i++) {
-    if (force || !state.meta[String(ids[i])]) missing.push(ids[i]);
-  }
-  if (!missing.length) {
-    for (var j = 0; j < ids.length; j++) warmCover((state.meta[String(ids[j])] || {}).coverUri);
-    return;
-  }
+  var missing = ids.slice(0, 8);
   fetchTracksMeta(missing).then(function (metas) {
     if (!active) return;
     (metas || []).forEach(function (t) {
       if (t && t.id) { state.meta[String(t.id)] = metaSlim(t) || t; warmCover(t.coverUri); }
     });
     saveMetaCache();
-    if (isCollectionPage()) ensureCollectionBlock();
+    var section = document.getElementById('psfav-collection');
+    if (section) applyBlockLikes(section, ids);
+    else if (isCollectionPage()) ensureCollectionBlock();
   }).catch(function (e) { warn('prefetchBlockMeta', e); });
 }
 async function fetchTracksMeta(ids) {
@@ -748,6 +868,149 @@ async function fetchTracksMeta(ids) {
     var json = await res.json();
     return (json && json.result) || [];
   } catch (e) { warn('fetchTracksMeta', e); return []; }
+}
+/* ---- действия строки: то же, что делает нативная строка ---- */
+function psApi() {
+  try { return window.pulsesyncApi || null; } catch (e) { return null; }
+}
+function psPlayTrack(trackId, albumId) {
+  var p = psApi();
+  if (!p || typeof p.playTrackById !== 'function') return false;
+  try {
+    if (albumId) p.playTrackById(String(trackId), { albumId: String(albumId) });
+    else p.playTrackById(String(trackId));
+    if (typeof p.refreshPlayerBar === 'function') { try { p.refreshPlayerBar(); } catch (e) {} }
+    return true;
+  } catch (e) { warn('playTrackById', e); return false; }
+}
+function psIsLiked(trackId) {
+  var p = psApi();
+  if (!p || typeof p.isTrackLiked !== 'function') return Promise.resolve(null);
+  try { return Promise.resolve(p.isTrackLiked(String(trackId))); } catch (e) { return Promise.resolve(null); }
+}
+function psSetLiked(trackId, want) {
+  var p = psApi();
+  if (!p) return Promise.resolve(false);
+  var fn = want ? p.likeTrack : p.unlikeTrack;
+  if (typeof fn !== 'function') return Promise.resolve(false);
+  try { return Promise.resolve(fn.call(p, String(trackId))); } catch (e) { warn('like', e); return Promise.resolve(false); }
+}
+/* likes через публичный API Яндекса: не зависит от контекста плеера */
+async function apiSetLiked(trackId, want) {
+  if (!readCreds() || !state.uid) return false;
+  var action = want ? 'add-multiple' : 'remove';
+  var path = '/users/' + state.uid + '/likes/tracks/' + action;
+  try {
+    var res = await apiFetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ 'track-ids': String(trackId) })
+    });
+    if (res && res.ok) return true;
+    warn('apiSetLiked status', res && res.status);
+  } catch (e) { warn('apiSetLiked', e); }
+  return false;
+}
+async function apiTrackLiked(trackId) {
+  try {
+    var metas = await fetchTracksMeta([String(trackId)]);
+    var t = metas && metas[0];
+    if (t && typeof t.liked === 'boolean') return t.liked;
+  } catch (e) { warn('apiTrackLiked', e); }
+  return null;
+}
+function paintHeart(heart, liked) {
+  if (!heart) return;
+  var want = !!liked;
+  heart.setAttribute('aria-pressed', want ? 'true' : 'false');
+  heart.setAttribute('aria-label', want ? 'Убрать из «Мне нравится»' : 'Добавить в «Мне нравится»');
+  var use = heart.querySelector('use');
+  if (use) use.setAttribute('xlink:href', '/icons/sprite.svg#' + (want ? 'liked_xxs' : 'like_xxs'));
+}
+function syncHeart(heart, trackId) {
+  psIsLiked(trackId).then(function (v) {
+    if (typeof v === 'boolean') paintHeart(heart, v);
+  }, function () {});
+}
+function reconcileLike(id, want, attempts) {
+  if (!active) { delete likeOverrides[id]; return; }
+  var finish = function () { delete likeOverrides[id]; paintRowHearts(); };
+  loadLikes(true).then(function () {
+    var v = !!state.likesIds[id];
+    if (v === want || attempts <= 0) { finish(); return; }
+    window.setTimeout(function () { reconcileLike(id, want, attempts - 1); }, 1500);
+  }, function () { finish(); });
+}
+/* Лайк применяется не мгновенно: держим локальный override до тех пор, пока приложение
+   само не подтвердит новое состояние через isTrackLiked. */
+async function toggleHeart(heart, trackId) {
+  var id = String(trackId);
+  var cur = isLikedId(id);
+  if (cur === null) cur = heart.getAttribute('aria-pressed') === 'true';
+  var want = !cur;
+  likeOverrides[id] = want;
+  paintRowHearts();
+  paintHeart(heart, want);
+  var ok = await apiSetLiked(id, want);
+  if (!ok) {
+    delete likeOverrides[id];
+    paintRowHearts();
+    paintHeart(heart, !want);
+    try { if (api && api.notifications && api.notifications.error) api.notifications.error('Не удалось изменить лайк'); } catch (e) {}
+    return;
+  }
+  window.setTimeout(function () { reconcileLike(id, want, 5); }, 1500);
+  try { var p = psApi(); if (p && typeof p.refreshPlayerBar === 'function') p.refreshPlayerBar(); } catch (e) {}
+}
+function navTo(href) {
+  if (!href) return;
+  try { if (api && api.router && typeof api.router.navigate === 'function') { api.router.navigate(href); return; } } catch (e) {}
+  try { window.location.href = href; } catch (e) {}
+}
+/* ---- собственное «…» меню строки (нативное из аддона недоступно) ---- */
+var psfavMenu = null;
+function psfavCloseMenu() {
+  if (psfavMenu && psfavMenu.parentNode) psfavMenu.parentNode.removeChild(psfavMenu);
+  psfavMenu = null;
+  document.removeEventListener('click', psfavDocClick, true);
+  document.removeEventListener('keydown', psfavEsc, true);
+}
+function psfavDocClick(ev) { if (psfavMenu && !psfavMenu.contains(ev.target)) psfavCloseMenu(); }
+function psfavEsc(ev) { if (ev.key === 'Escape') psfavCloseMenu(); }
+function psfavMenuItem(label, fn) {
+  var b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'psfav-menu-item';
+  b.setAttribute('role', 'menuitem');
+  b.textContent = label;
+  b.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); psfavCloseMenu(); fn(); });
+  return b;
+}
+function psfavOpenMenu(anchor, ctx) {
+  psfavCloseMenu();
+  var menu = document.createElement('div');
+  menu.className = 'psfav-menu';
+  menu.setAttribute('role', 'menu');
+  menu.appendChild(psfavMenuItem('Играть', function () { psPlayTrack(ctx.id, ctx.albumId); }));
+  menu.appendChild(psfavMenuItem('Добавить в очередь', function () {
+    var p = psApi();
+    if (p && typeof p.addTrackToQueueById === 'function') { try { p.addTrackToQueueById(ctx.id); } catch (e) {} }
+  }));
+  menu.appendChild(psfavMenuItem('Открыть страницу трека', function () { navTo(ctx.href); }));
+  var likedNow = isLikedId(ctx.id);
+  menu.appendChild(psfavMenuItem(likedNow ? 'Убрать из «Мне нравится»' : 'Добавить в «Мне нравится»', function () { if (ctx.heart) toggleHeart(ctx.heart, ctx.id); }));
+  menu.appendChild(psfavMenuItem('Убрать из «Избранного»', function () { toggle(ctx.id); }));
+  document.body.appendChild(menu);
+  var r = anchor.getBoundingClientRect();
+  var mw = menu.offsetWidth, mh = menu.offsetHeight;
+  var x = Math.max(8, Math.min(r.right - mw, window.innerWidth - mw - 8));
+  var y = r.bottom + 6;
+  if (y + mh > window.innerHeight - 8) y = Math.max(8, r.top - mh - 6);
+  menu.style.left = x + 'px';
+  menu.style.top = y + 'px';
+  psfavMenu = menu;
+  document.addEventListener('click', psfavDocClick, true);
+  document.addEventListener('keydown', psfavEsc, true);
 }
 function fillRow(row, t, sizing) {
   var title = t.title || 'Трек';
@@ -768,10 +1031,16 @@ function fillRow(row, t, sizing) {
   var titleLink = row.querySelector('[data-test-id="TRACK_TITLE"]');
   if (titleLink) {
     var album = (t.albums && t.albums[0]) || null;
+    var trackHref = album && album.id ? '/album/track?albumId=' + album.id + '&trackId=' + t.id : '/track/' + t.id;
     titleLink.setAttribute('aria-label', 'Трек ' + title + ' ');
-    titleLink.setAttribute('href', album && album.id ? '/album/track?albumId=' + album.id + '&trackId=' + t.id : '/track/' + t.id);
+    titleLink.setAttribute('href', trackHref);
     var titleSpan = titleLink.querySelector('span');
     if (titleSpan) titleSpan.textContent = title;
+    titleLink.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      navTo(trackHref);
+    }, true);
   }
   var artistsBox = row.querySelector('[class*="SeparatedArtists_root"]');
   if (artistsBox) {
@@ -801,12 +1070,19 @@ function fillRow(row, t, sizing) {
   }
   var heart = row.querySelector('[data-test-id="LIKE_BUTTON"]');
   if (heart) {
-    heart.style.pointerEvents = 'none';
-    if (typeof t.liked === 'boolean') {
-      heart.setAttribute('aria-pressed', t.liked ? 'true' : 'false');
-      var use = heart.querySelector('use');
-      if (use) use.setAttribute('xlink:href', '/icons/sprite.svg#' + (t.liked ? 'liked_xxs' : 'like_xxs'));
+    heart.style.pointerEvents = '';
+    heart.setAttribute('data-psfav-heart', '1');
+    var likedNow = isLikedId(t.id);
+    if (likedNow === null) {
+      if (typeof t.liked === 'boolean') paintHeart(heart, t.liked);
+    } else {
+      paintHeart(heart, likedNow);
     }
+    heart.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      toggleHeart(heart, t.id);
+    }, true);
     var stale = row.querySelector('[data-psstar="1"]');
     if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
     if (heart.parentNode) {
@@ -818,13 +1094,71 @@ function fillRow(row, t, sizing) {
       if (sizing) sizing.push({ star: star, anchor: heart, templateSpan: heart.querySelector('span') });
     }
   }
+  var menuBtn = row.querySelector('[data-test-id="TRACK_CONTEXT_MENU_BUTTON"]');
+  if (menuBtn) {
+    menuBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      psfavOpenMenu(menuBtn, { id: String(t.id), albumId: album && album.id, href: trackHref, heart: heart });
+    }, true);
+  }
+  var coverPlay = row.querySelector('[data-test-id="PLAY_BUTTON_WITH_COVER"]');
+  if (coverPlay) {
+    coverPlay.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      psPlayTrack(t.id, album && album.id);
+    }, true);
+  }
   row.addEventListener('click', function (ev) {
-    if (ev.target && ev.target.closest && ev.target.closest('[data-psstar="1"]')) return;
+    var tgt = ev.target;
+    if (tgt && tgt.closest && tgt.closest('[data-psstar="1"], [data-psfav-heart="1"], a, button, [data-test-id="PLAY_BUTTON_WITH_COVER"]')) return;
     ev.preventDefault();
     ev.stopPropagation();
-    openPlaylistPage();
+    navTo(trackHref);
   }, true);
   return row;
+}
+/* Одни и те же треки встречаются и в «Мне нравится», и в нашем блоке:
+   после любого изменения лайка красим сердечки во всех видимых строках. */
+/* Счётчик в заголовке блока «Мне нравится» принадлежит приложению: сами мы его
+   перерисовать не можем, поэтому правим число на дельту (+1/-1) после клика. */
+function bumpLikesHeader(delta) {
+  if (!delta) return;
+  try {
+    var likes = document.querySelector('[data-test-id="COLLECTION_PLAYLIST_WITH_LIKES"]');
+    if (!likes) return;
+    var desc = likes.querySelector('[data-test-id="BLOCK_HEADER_DESCRIPTION"]');
+    if (!desc) return;
+    var text = String(desc.textContent || '');
+    var m = /(\d+)/.exec(text);
+    if (!m) return;
+    var next = Math.max(0, parseInt(m[1], 10) + delta);
+    desc.textContent = String(next) + ' ' + pluralTracks(next);
+  } catch (e) {}
+}
+function paintRowHearts() {
+  var hearts = document.querySelectorAll('[data-psfav-heart="1"]');
+  for (var i = 0; i < hearts.length; i++) {
+    var row = hearts[i].closest ? hearts[i].closest('[data-test-id="TRACK_PLAYLIST"]') : null;
+    var id = row ? row.getAttribute('data-pulsesync-track-id') : null;
+    if (!id) continue;
+    var liked = isLikedId(id);
+    if (liked !== null) paintHeart(hearts[i], liked);
+  }
+}
+function applyBlockLikes(section, ids) {
+  if (!section) return;
+  var rows = section.querySelectorAll('[data-psfav-row="1"]');
+  for (var i = 0; i < rows.length; i++) {
+    var id = rows[i].getAttribute('data-pulsesync-track-id');
+    if (!id) continue;
+    var heart = rows[i].querySelector('[data-psfav-heart="1"]');
+    if (!heart) continue;
+    var likedNow = isLikedId(id);
+    if (likedNow !== null) paintHeart(heart, likedNow);
+    else { var meta = state.meta[String(id)]; if (meta && typeof meta.liked === 'boolean') paintHeart(heart, meta.liked); }
+  }
 }
 function buildCollectionSection(template) {
   var section = template.cloneNode(true);
@@ -865,7 +1199,10 @@ function fillCollectionSection(section, ids) {
     cover.setAttribute('srcset', src + ' 1x, ' + coverSrc(state.cover, '400x400') + ' 2x');
   }
   var sig = ids.slice(0, 8).join(',') + '|' + count + '|' + (state.cover || '') + '|' + (state.title || '');
-  if (section.getAttribute('data-psfav-sig') === sig && section.querySelector('[data-psfav-row="1"]')) return;
+  if (section.getAttribute('data-psfav-sig') === sig && section.querySelector('[data-psfav-row="1"]')) {
+    applyBlockLikes(section, ids);
+    return;
+  }
   section.setAttribute('data-psfav-sig', sig);
   var columns = section.querySelectorAll('[data-test-id="CAROUSEL_WITH_COLUMNS_BLOCK_COLUMN"]');
   var baseRow = state.favRowTemplate;
@@ -908,6 +1245,10 @@ function reserveBlockSpace() {
   var h = likes.offsetHeight;
   if (h) el.style.height = h + 'px';
   likes.parentNode.insertBefore(el, likes.nextSibling);
+  if (!h) {
+    window.setTimeout(function () { if (el && el.parentNode) updatePlaceholderHeight(el); }, 50);
+    window.setTimeout(function () { if (el && el.parentNode) updatePlaceholderHeight(el); }, 200);
+  }
   return el;
 }
 function updatePlaceholderHeight(ph) {
@@ -956,7 +1297,7 @@ async function ensureCollectionBlock() {
     if (state.favBlockBusy) { state.favBlockPending = true; return; }
     var likes = document.querySelector('[data-test-id="COLLECTION_PLAYLIST_WITH_LIKES"]');
     if (!likes || !likes.parentNode) return;
-    var likeRow = likes.querySelector('[data-test-id="TRACK_PLAYLIST"]');
+    var likeRow = pickTemplateRow(likes);
     var likeTitle = likeRow ? likeRow.querySelector('a[data-test-id="TRACK_TITLE"]') : null;
     var likeCover = likes.querySelector('img[data-test-id="BLOCK_HEADER_COVER"]');
     if (!likeRow || !likeTitle || !likeCover || !likeCover.getAttribute('src')) {
@@ -988,6 +1329,7 @@ async function ensureCollectionBlock() {
       if (!state.order.length && !state.lastReload) await reloadPlaylist(true);
       var ids = state.order.slice(0, 8);
       fillCollectionSection(section, ids);
+      applyBlockLikes(section, ids);
       var missing = [];
       ids.forEach(function (id) { if (!state.meta[String(id)]) missing.push(id); });
       if (missing.length) {
@@ -997,7 +1339,9 @@ async function ensureCollectionBlock() {
         });
         saveMetaCache();
         fillCollectionSection(section, ids);
+        applyBlockLikes(section, ids);
       }
+      if (state.likesLoadedAt) paintRowHearts();
     } finally {
       state.favBlockBusy = false;
     }

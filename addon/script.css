@@ -9,3 +9,42 @@
   [data-psstar] .psstar-fill, [data-psstar] .psstar-outline { transition: none; }
   [data-psstar]:active span { transform: none; }
 }
+/* клик мышью не должен рисовать фокусное кольцо на наших кнопках */
+#psfav-collection [data-psfav-heart="1"]:focus:not(:focus-visible),
+#psfav-collection [data-psstar="1"]:focus:not(:focus-visible),
+[data-psstar="1"]:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+#psfav-collection [data-psfav-heart="1"]:focus-visible,
+#psfav-collection [data-psstar="1"]:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+/* собственное «…» меню */
+.psfav-menu {
+  position: fixed;
+  z-index: 100000;
+  min-width: 210px;
+  background: #232326;
+  border: 1px solid rgba(255,255,255,.08);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0,0,0,.55);
+  padding: 6px;
+  font-family: inherit;
+}
+.psfav-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  padding: 9px 12px;
+  color: #e6e6e6;
+  font-size: 13px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+.psfav-menu-item:hover { background: rgba(255,255,255,.09); color: #fff; }
