@@ -584,6 +584,7 @@ function scan() {
   if (!isCollectionPage()) dropPlaceholder();
   else if (document.getElementById('psfav-placeholder')) updatePlaceholderHeight();
   try {
+    applyFavPageParity();
     ensureDesktopBarStar();
     ensureVibeBarStar();
     ensureRowStars();
@@ -700,15 +701,26 @@ var definition = Object.freeze({
     try {
       offTrack = api.client.onCurrentTrackChange(function (track) { applyTrack(track); scheduleScan(); });
     } catch (e) {}
-    /* Клик по нативному сердечку (в блоке «Мне нравится» или на странице плейлиста)
-       тоже меняет лайк — перечитываем список и перекрашиваем сердечки в нашем блоке. */
+    /* Клик по нативному сердечку (в блоке «Мне нравится», на странице плейлиста,
+       в панели плеера) меняет лайк. Сразу ставим оптимистичное значение и
+       перекрашиваем все сердечки, затем сверяемся с сервером. */
     var onHeartClick = function (ev) {
       var t = ev.target;
       if (!t || !t.closest) return;
-      if (t.closest('[data-psfav-heart="1"]')) return;
-      if (!t.closest('[data-test-id="LIKE_BUTTON"]')) return;
-      window.setTimeout(function () { if (active) loadLikes(true); }, 3000);
-      window.setTimeout(function () { if (active) loadLikes(true); }, 6000);
+      var heart = t.closest('[data-test-id="LIKE_BUTTON"]');
+      if (!heart) return;
+      if (heart.closest('#psfav-collection') || heart.getAttribute('data-psfav-heart') === '1') return;
+      if (isPlaylistLikeHeart(heart)) return;
+      var id = heartTrackId(heart);
+      if (!id) return;
+      var cur = isLikedId(id);
+      if (cur === null) cur = heart.getAttribute('aria-pressed') === 'true';
+      var want = !cur;
+      likeOverrides[id] = want;
+      paintRowHearts();
+      window.setTimeout(function () {
+        if (active) reconcileLike(id, want, 4);
+      }, 1500);
     };
     document.addEventListener('click', onHeartClick, true);
     var offRoute = null;
@@ -758,6 +770,42 @@ window.__PULSESYNC_ADDON_QUEUE__.push(function () { return definition; });
 var FAV_HREF = '/playlists?playlistUuid=' + PLAYLIST_UUID;
 function isCollectionPage() {
   return location.pathname === '/collection' || location.pathname.indexOf('/collection/') === 0;
+}
+/* Страница плейлиста «Избранное» должна выглядеть как «Мне нравится»:
+   у любимого плейлиста приложение скрывает шестерёнки обычного плейлиста
+   (лайк плейлиста, закреп, трейлер, загрузку трека, правку обложки/названия/
+   описания), а строку «обновил плейлист» заменяет на имя владельца. */
+function isFavPlaylistPage() {
+  if (location.pathname === '/playlists/' + PLAYLIST_UUID) return true;
+  if (location.pathname === '/playlists' && location.search.indexOf('playlistUuid=' + PLAYLIST_UUID) >= 0) return true;
+  return false;
+}
+function syncFavPageClass() {
+  var on = isFavPlaylistPage();
+  try {
+    var root = document.documentElement;
+    if (on) root.classList.add('psfav-mirror-likes');
+    else root.classList.remove('psfav-mirror-likes');
+  } catch (e) {}
+  return on;
+}
+/* На странице «Избранного» оставляем в строке только имя владельца:
+   убираем «/ создано …», «обновил плейлист …» и счётчик с длительностью. */
+function mirrorLikesMeta() {
+  if (!isFavPlaylistPage()) return;
+  try {
+    var el = document.querySelector('[data-test-id="PLAYLIST_HEADER_UPDATED_TEXT"]');
+    if (!el) return;
+    var txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!txt) return;
+    var owner = txt.split(/\s+(?:обновил(?:а|и)?\s+плейлист|\/\s*создано|•)/i)[0].trim();
+    if (!owner) return;
+    if (txt !== owner) el.textContent = owner;
+  } catch (e) {}
+}
+function applyFavPageParity() {
+  if (!syncFavPageClass()) return;
+  mirrorLikesMeta();
 }
 function pluralTracks(n) {
   var m10 = n % 10, m100 = n % 100;
@@ -922,10 +970,14 @@ async function apiTrackLiked(trackId) {
 function paintHeart(heart, liked) {
   if (!heart) return;
   var want = !!liked;
+  var href = '/icons/sprite.svg#' + (want ? 'liked_xxs' : 'like_xxs');
+  var use = heart.querySelector('use');
+  var pressed = heart.getAttribute('aria-pressed') === (want ? 'true' : 'false');
+  var iconOk = !use || use.getAttribute('xlink:href') === href || use.getAttribute('href') === href;
+  if (pressed && iconOk) return;
   heart.setAttribute('aria-pressed', want ? 'true' : 'false');
   heart.setAttribute('aria-label', want ? 'Убрать из «Мне нравится»' : 'Добавить в «Мне нравится»');
-  var use = heart.querySelector('use');
-  if (use) use.setAttribute('xlink:href', '/icons/sprite.svg#' + (want ? 'liked_xxs' : 'like_xxs'));
+  if (use) use.setAttribute('xlink:href', href);
 }
 function syncHeart(heart, trackId) {
   psIsLiked(trackId).then(function (v) {
@@ -951,11 +1003,13 @@ async function toggleHeart(heart, trackId) {
   likeOverrides[id] = want;
   paintRowHearts();
   paintHeart(heart, want);
+  bumpLikesHeader(want ? 1 : -1);
   var ok = await apiSetLiked(id, want);
   if (!ok) {
     delete likeOverrides[id];
     paintRowHearts();
     paintHeart(heart, !want);
+    bumpLikesHeader(want ? -1 : 1);
     try { if (api && api.notifications && api.notifications.error) api.notifications.error('Не удалось изменить лайк'); } catch (e) {}
     return;
   }
@@ -1122,7 +1176,20 @@ function fillRow(row, t, sizing) {
 /* Одни и те же треки встречаются и в «Мне нравится», и в нашем блоке:
    после любого изменения лайка красим сердечки во всех видимых строках. */
 /* Счётчик в заголовке блока «Мне нравится» принадлежит приложению: сами мы его
-   перерисовать не можем, поэтому правим число на дельту (+1/-1) после клика. */
+   перерисовать не можем, поэтому правим число на дельту (+1/-1) после клика,
+   а после ответа сервера выставляем точное значение. */
+function setLikesHeaderCount(n) {
+  if (typeof n !== 'number' || !isFinite(n)) return;
+  try {
+    var likes = document.querySelector('[data-test-id="COLLECTION_PLAYLIST_WITH_LIKES"]');
+    if (!likes) return;
+    var desc = likes.querySelector('[data-test-id="BLOCK_HEADER_DESCRIPTION"]');
+    if (!desc) return;
+    var text = String(Math.max(0, n)) + ' ' + pluralTracks(n);
+    if (desc.textContent !== text) desc.textContent = text;
+    desc.setAttribute('title', text);
+  } catch (e) {}
+}
 function bumpLikesHeader(delta) {
   if (!delta) return;
   try {
@@ -1133,18 +1200,48 @@ function bumpLikesHeader(delta) {
     var text = String(desc.textContent || '');
     var m = /(\d+)/.exec(text);
     if (!m) return;
-    var next = Math.max(0, parseInt(m[1], 10) + delta);
-    desc.textContent = String(next) + ' ' + pluralTracks(next);
+    setLikesHeaderCount(parseInt(m[1], 10) + delta);
   } catch (e) {}
 }
+/* Идентификатор трека для любой сердечной кнопки: строка списка, наш блок,
+   панель плеера, страница трека. Кнопка лайка самого плейлиста в шапке
+   трек-идентификатора не имеет и остаётся нетронутой. */
+function heartTrackId(heart) {
+  if (!heart) return null;
+  var row = heart.closest ? heart.closest('[data-test-id="TRACK_PLAYLIST"]') : null;
+  if (row) {
+    var id = row.getAttribute('data-pulsesync-track-id');
+    if (id) return String(id);
+  }
+  var holder = heart.closest ? heart.closest('[data-pulsesync-track-id]') : null;
+  if (holder) {
+    var hid = holder.getAttribute('data-pulsesync-track-id');
+    if (hid) return String(hid);
+  }
+  if (heart.closest && heart.closest('[data-test-id="PLAYERBAR_DESKTOP"], [data-test-id="VIBE_PLAYERBAR"]')) {
+    return state.currentId ? String(state.currentId) : null;
+  }
+  var m = /[?&]trackId=(\d+)/.exec(location.search);
+  if (m) return m[1];
+  var m2 = /^\/track\/(\d+)/.exec(location.pathname);
+  if (m2) return m2[1];
+  return null;
+}
+/* Кнопка лайка в шапке плейлиста относится к самому плейлисту, а не к треку. */
+function isPlaylistLikeHeart(heart) {
+  return !!(heart && heart.closest && heart.closest('[class*="PageHeaderPlaylist_likeControl"]'));
+}
+/* Сердечки рисуем во всех видимых местах: строки всех плейлистов, блок
+   «Мне нравится» в Коллекции, панель плеера и наш собственный блок. */
 function paintRowHearts() {
-  var hearts = document.querySelectorAll('[data-psfav-heart="1"]');
+  var hearts = document.querySelectorAll('[data-test-id="LIKE_BUTTON"]');
   for (var i = 0; i < hearts.length; i++) {
-    var row = hearts[i].closest ? hearts[i].closest('[data-test-id="TRACK_PLAYLIST"]') : null;
-    var id = row ? row.getAttribute('data-pulsesync-track-id') : null;
+    var heart = hearts[i];
+    if (isPlaylistLikeHeart(heart)) continue;
+    var id = heartTrackId(heart);
     if (!id) continue;
     var liked = isLikedId(id);
-    if (liked !== null) paintHeart(hearts[i], liked);
+    if (liked !== null) paintHeart(heart, liked);
   }
 }
 function applyBlockLikes(section, ids) {

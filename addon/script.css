@@ -22,6 +22,18 @@
   outline-offset: 2px;
 }
 
+/* Страница «Избранное» повторяет «Мне нравится»: убираем управление,
+   которое есть только у обычного плейлиста. */
+html.psfav-mirror-likes [data-test-id="PLAYLIST_HEADER_ADD_COVER_BUTTON"],
+html.psfav-mirror-likes [data-test-id="PLAYLIST_HEADER_ADD_DESCRIPTION_BUTTON"],
+html.psfav-mirror-likes [data-test-id="PLAYLIST_HEADER_CHANGE_DESCRIPTION_BUTTON"],
+html.psfav-mirror-likes [data-test-id="PLAYLIST_HEADER_UPLOAD_UGC_BUTTON"],
+html.psfav-mirror-likes [data-test-id="EDIT_TITLE_BUTTON"],
+html.psfav-mirror-likes [class*="PageHeaderPlaylist_likeControl"],
+html.psfav-mirror-likes [class*="PageHeaderPlaylist_trailerControl"] {
+  display: none !important;
+}
+
 /* собственное «…» меню */
 .psfav-menu {
   position: fixed;
