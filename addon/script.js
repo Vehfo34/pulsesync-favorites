@@ -1031,29 +1031,120 @@ function psfavCloseMenu() {
 }
 function psfavDocClick(ev) { if (psfavMenu && !psfavMenu.contains(ev.target)) psfavCloseMenu(); }
 function psfavEsc(ev) { if (ev.key === 'Escape') psfavCloseMenu(); }
-function psfavMenuItem(label, fn) {
+function psfavMenuIcon(name) {
+  var svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'psfav-menu-icon');
+  svg.setAttribute('width', '20');
+  svg.setAttribute('height', '20');
+  svg.setAttribute('aria-hidden', 'true');
+  if (name === 'star') {
+    var p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', STAR_D);
+    p.setAttribute('fill', 'currentColor');
+    p.setAttribute('stroke', 'none');
+    svg.appendChild(p);
+  } else {
+    var use = document.createElementNS(SVG_NS, 'use');
+    use.setAttribute('href', '/icons/sprite.svg#' + name);
+    svg.appendChild(use);
+  }
+  return svg;
+}
+function psfavMenuItem(label, fn, icon) {
   var b = document.createElement('button');
   b.type = 'button';
   b.className = 'psfav-menu-item';
   b.setAttribute('role', 'menuitem');
-  b.textContent = label;
-  b.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); psfavCloseMenu(); fn(); });
+  if (icon) b.appendChild(psfavMenuIcon(icon));
+  var span = document.createElement('span');
+  span.className = 'psfav-menu-label';
+  span.textContent = label;
+  b.appendChild(span);
+  b.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); psfavCloseMenu(); try { fn(); } catch (e) { warn('fav-menu', e); } });
   return b;
+}
+function psfavMenuSep() {
+  var d = document.createElement('div');
+  d.className = 'psfav-menu-sep';
+  return d;
+}
+function psfavCopyText(text) {
+  var ok = false;
+  try {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.select();
+    ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+  } catch (e) {}
+  if (!ok) {
+    try { if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text); ok = true; } } catch (e2) {}
+  }
+  try { if (api && api.toasts && api.toasts.show) api.toasts.show(ok ? 'Ссылка скопирована' : 'Не удалось скопировать ссылку'); } catch (e3) {}
+  return ok;
+}
+function psPlayVibe(trackId) {
+  var c = api && api.client;
+  try {
+    if (c && typeof c.playVibe === 'function') { c.playVibe({ seeds: [String(trackId)] }); return true; }
+    var p = psApi();
+    if (p && typeof p.playVibe === 'function') { p.playVibe({ seeds: [String(trackId)] }); return true; }
+  } catch (e) { warn('playVibe', e); }
+  return false;
+}
+function psQueueTrack(trackId, albumId, next) {
+  var c = api && api.client;
+  if (!c || typeof c.addTrackToQueueById !== 'function') return false;
+  try {
+    var opts = { albumId: albumId ? String(albumId) : undefined };
+    if (next) opts.position = 'next';
+    c.addTrackToQueueById(String(trackId), opts);
+    return true;
+  } catch (e) { warn('addTrackToQueueById', e); return false; }
+}
+function psDislikeTrack(trackId, albumId) {
+  var c = api && api.client;
+  if (!c || typeof c.dislikeTrack !== 'function') return false;
+  try { c.dislikeTrack(String(trackId), { albumId: albumId ? String(albumId) : undefined }); return true; } catch (e) { warn('dislikeTrack', e); return false; }
+}
+function psDownloadTrack(trackId, fileMode) {
+  try {
+    if (!api || !api.downloads || typeof api.downloads.track !== 'function') return false;
+    api.downloads.track(String(trackId), { mode: fileMode ? 'file' : 'offline' }).then(function () {
+      try { if (api.toasts && api.toasts.show) api.toasts.show(fileMode ? 'Скачивание в файл начато' : 'Загрузка начата'); } catch (e) {}
+    }).catch(function () {
+      try { if (api.toasts && api.toasts.show) api.toasts.show('Не удалось начать скачивание'); } catch (e) {}
+    });
+    return true;
+  } catch (e) { warn('downloads.track', e); return false; }
 }
 function psfavOpenMenu(anchor, ctx) {
   psfavCloseMenu();
   var menu = document.createElement('div');
   menu.className = 'psfav-menu';
   menu.setAttribute('role', 'menu');
-  menu.appendChild(psfavMenuItem('Играть', function () { psPlayTrack(ctx.id, ctx.albumId); }));
-  menu.appendChild(psfavMenuItem('Добавить в очередь', function () {
-    var p = psApi();
-    if (p && typeof p.addTrackToQueueById === 'function') { try { p.addTrackToQueueById(ctx.id); } catch (e) {} }
-  }));
-  menu.appendChild(psfavMenuItem('Открыть страницу трека', function () { navTo(ctx.href); }));
   var likedNow = isLikedId(ctx.id);
-  menu.appendChild(psfavMenuItem(likedNow ? 'Убрать из «Мне нравится»' : 'Добавить в «Мне нравится»', function () { if (ctx.heart) toggleHeart(ctx.heart, ctx.id); }));
-  menu.appendChild(psfavMenuItem('Убрать из «Избранного»', function () { toggle(ctx.id); }));
+  menu.appendChild(psfavMenuItem(likedNow ? 'Убрать из «Мне нравится»' : 'Добавить в «Мне нравится»', function () {
+    if (ctx.heart) toggleHeart(ctx.heart, ctx.id);
+  }, 'liked_xxs'));
+  menu.appendChild(psfavMenuItem('Моя волна по треку', function () { psPlayVibe(ctx.id); }, 'vibe_xxs'));
+  menu.appendChild(psfavMenuItem('Скачать', function () { psDownloadTrack(ctx.id, false); }, 'download_xxs'));
+  menu.appendChild(psfavMenuItem('Скачать в файл', function () { psDownloadTrack(ctx.id, true); }, 'download_xxs'));
+  menu.appendChild(psfavMenuItem('Играть следующим', function () { psQueueTrack(ctx.id, ctx.albumId, true); }, 'playNext_xxs'));
+  menu.appendChild(psfavMenuItem('Добавить в конец очереди', function () { psQueueTrack(ctx.id, ctx.albumId, false); }, 'playLast_xxs'));
+  menu.appendChild(psfavMenuItem('Не нравится', function () { psDislikeTrack(ctx.id, ctx.albumId); }, 'dislike_xxs'));
+  menu.appendChild(psfavMenuSep());
+  menu.appendChild(psfavMenuItem('Поделиться', function () {
+    var link = ctx.albumId ? 'https://music.yandex.ru/album/' + ctx.albumId + '/track/' + ctx.id : 'https://music.yandex.ru/track/' + ctx.id;
+    psfavCopyText(link);
+  }, 'share_xxs'));
+  if (ctx.albumId) menu.appendChild(psfavMenuItem('Перейти к альбому', function () { navTo('/album/' + ctx.albumId); }, 'album_xxs'));
+  if (ctx.artistId) menu.appendChild(psfavMenuItem('Перейти к исполнителю', function () { navTo('/artist?artistId=' + ctx.artistId); }, 'artist_xxs'));
+  menu.appendChild(psfavMenuSep());
+  menu.appendChild(psfavMenuItem('Убрать из «Избранного»', function () { toggle(ctx.id); }, 'star'));
   document.body.appendChild(menu);
   var r = anchor.getBoundingClientRect();
   var mw = menu.offsetWidth, mh = menu.offsetHeight;
@@ -1063,8 +1154,11 @@ function psfavOpenMenu(anchor, ctx) {
   menu.style.left = x + 'px';
   menu.style.top = y + 'px';
   psfavMenu = menu;
-  document.addEventListener('click', psfavDocClick, true);
-  document.addEventListener('keydown', psfavEsc, true);
+  window.setTimeout(function () {
+    if (!psfavMenu) return;
+    document.addEventListener('click', psfavDocClick, true);
+    document.addEventListener('keydown', psfavEsc, true);
+  }, 0);
 }
 function fillRow(row, t, sizing) {
   var title = t.title || 'Трек';
@@ -1153,7 +1247,7 @@ function fillRow(row, t, sizing) {
     menuBtn.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
-      psfavOpenMenu(menuBtn, { id: String(t.id), albumId: album && album.id, href: trackHref, heart: heart });
+      psfavOpenMenu(menuBtn, { id: String(t.id), albumId: album && album.id, artistId: artists[0] && artists[0].id, href: trackHref, heart: heart });
     }, true);
   }
   var coverPlay = row.querySelector('[data-test-id="PLAY_BUTTON_WITH_COVER"]');
@@ -1164,13 +1258,6 @@ function fillRow(row, t, sizing) {
       psPlayTrack(t.id, album && album.id);
     }, true);
   }
-  row.addEventListener('click', function (ev) {
-    var tgt = ev.target;
-    if (tgt && tgt.closest && tgt.closest('[data-psstar="1"], [data-psfav-heart="1"], a, button, [data-test-id="PLAY_BUTTON_WITH_COVER"]')) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    navTo(trackHref);
-  }, true);
   return row;
 }
 /* Одни и те же треки встречаются и в «Мне нравится», и в нашем блоке:
