@@ -1068,11 +1068,6 @@ function psfavMenuItem(label, fn, icon) {
   b.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); psfavCloseMenu(); try { fn(); } catch (e) { warn('fav-menu', e); } });
   return b;
 }
-function psfavMenuSep() {
-  var d = document.createElement('div');
-  d.className = 'psfav-menu-sep';
-  return d;
-}
 function psfavCopyText(text) {
   var ok = false;
   try {
@@ -1135,21 +1130,19 @@ function psfavOpenMenu(anchor, ctx) {
   var likedNow = isLikedId(ctx.id);
   menu.appendChild(psfavMenuItem(likedNow ? 'Убрать из «Мне нравится»' : 'Добавить в «Мне нравится»', function () {
     if (ctx.heart) toggleHeart(ctx.heart, ctx.id);
-  }, 'liked_xxs'));
+  }, likedNow ? 'liked_xxs' : 'like_xxs'));
   menu.appendChild(psfavMenuItem('Моя волна по треку', function () { psPlayVibe(ctx.id); }, 'vibe_xxs'));
   menu.appendChild(psfavMenuItem('Скачать', function () { psDownloadTrack(ctx.id, false); }, 'download_xxs'));
   menu.appendChild(psfavMenuItem('Скачать в файл', function () { psDownloadTrack(ctx.id, true); }, 'download_xxs'));
   menu.appendChild(psfavMenuItem('Играть следующим', function () { psQueueTrack(ctx.id, ctx.albumId, true); }, 'playNext_xxs'));
   menu.appendChild(psfavMenuItem('Добавить в конец очереди', function () { psQueueTrack(ctx.id, ctx.albumId, false); }, 'playLast_xxs'));
   menu.appendChild(psfavMenuItem('Не нравится', function () { psDislikeTrack(ctx.id, ctx.albumId); }, 'dislike_xxs'));
-  menu.appendChild(psfavMenuSep());
   menu.appendChild(psfavMenuItem('Поделиться', function () {
     var link = ctx.albumId ? 'https://music.yandex.ru/album/' + ctx.albumId + '/track/' + ctx.id : 'https://music.yandex.ru/track/' + ctx.id;
     psfavCopyText(link);
   }, 'share_xxs'));
   if (ctx.albumId) menu.appendChild(psfavMenuItem('Перейти к альбому', function () { navTo('/album/' + ctx.albumId); }, 'album_xxs'));
   if (ctx.artistId) menu.appendChild(psfavMenuItem('Перейти к исполнителю', function () { navTo('/artist?artistId=' + ctx.artistId); }, 'artist_xxs'));
-  menu.appendChild(psfavMenuSep());
   menu.appendChild(psfavMenuItem('Убрать из «Избранного»', function () { toggle(ctx.id); }, 'star'));
   document.body.appendChild(menu);
   var r = anchor.getBoundingClientRect();
