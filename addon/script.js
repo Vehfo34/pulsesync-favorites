@@ -1029,7 +1029,12 @@ function psfavCloseMenu() {
   document.removeEventListener('click', psfavDocClick, true);
   document.removeEventListener('keydown', psfavEsc, true);
 }
-function psfavDocClick(ev) { if (psfavMenu && !psfavMenu.contains(ev.target)) psfavCloseMenu(); }
+function psfavDocClick(ev) {
+  if (!psfavMenu) return;
+  if (psfavMenu.contains(ev.target)) return;
+  if (psfavMenu.__psfavAnchor && psfavMenu.__psfavAnchor.contains(ev.target)) return;
+  psfavCloseMenu();
+}
 function psfavEsc(ev) { if (ev.key === 'Escape') psfavCloseMenu(); }
 function psfavMenuIcon(name) {
   var svg = document.createElementNS(SVG_NS, 'svg');
@@ -1126,6 +1131,7 @@ function psfavOpenMenu(anchor, ctx) {
   var menu = document.createElement('div');
   menu.className = 'psfav-menu';
   menu.setAttribute('role', 'menu');
+  menu.__psfavAnchor = anchor;
   var likedNow = isLikedId(ctx.id);
   menu.appendChild(psfavMenuItem(likedNow ? 'Убрать из «Мне нравится»' : 'Добавить в «Мне нравится»', function () {
     if (ctx.heart) toggleHeart(ctx.heart, ctx.id);
@@ -1247,6 +1253,7 @@ function fillRow(row, t, sizing) {
     menuBtn.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
+      if (psfavMenu && psfavMenu.__psfavAnchor === menuBtn) { psfavCloseMenu(); return; }
       psfavOpenMenu(menuBtn, { id: String(t.id), albumId: album && album.id, artistId: artists[0] && artists[0].id, href: trackHref, heart: heart });
     }, true);
   }
