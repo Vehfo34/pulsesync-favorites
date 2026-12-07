@@ -1068,7 +1068,7 @@ function psfavMenuItem(label, fn, icon) {
   b.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); psfavCloseMenu(); try { fn(); } catch (e) { warn('fav-menu', e); } });
   return b;
 }
-function psfavCopyText(text) {
+function psfavCopyRaw(text) {
   var ok = false;
   try {
     var ta = document.createElement('textarea');
@@ -1083,8 +1083,99 @@ function psfavCopyText(text) {
   if (!ok) {
     try { if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text); ok = true; } } catch (e2) {}
   }
-  try { if (api && api.toasts && api.toasts.show) api.toasts.show(ok ? 'Ссылка скопирована' : 'Не удалось скопировать ссылку'); } catch (e3) {}
   return ok;
+}
+/* Тост приложения (api.toasts) выглядит иначе, чем тост Яндекс Музыки,
+   поэтому для действий строки рисуем такой же зелёный тост в правом нижнем
+   углу: метрики сняты с нативного «Скопировано: …». */
+function psfavToast(text) {
+  try {
+    var prev = document.getElementById('psfav-toast');
+    if (prev && prev.parentNode) prev.parentNode.removeChild(prev);
+    var el = document.createElement('div');
+    el.id = 'psfav-toast';
+    el.textContent = text;
+    el.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:10000;' +
+      'background-color:rgb(76,175,80);color:#fff;font-size:14px;font-weight:400;' +
+      'line-height:21px;font-family:"YS Text",sans-serif;border-radius:4px;' +
+      'padding:12px 24px;box-shadow:0 2px 8px rgba(0,0,0,.3);' +
+      'pointer-events:none;transition:opacity .2s';
+    document.body.appendChild(el);
+    setTimeout(function () {
+      el.style.opacity = '0';
+      setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 220);
+    }, 3200);
+  } catch (e) {}
+}
+function psfavCopyText(text) {
+  var ok = psfavCopyRaw(text);
+  psfavToast(ok ? 'Ссылка скопирована' : 'Не удалось скопировать ссылку');
+  return ok;
+}
+/* Нативная кнопка «Копировать название трека» кладёт в буфер
+   «Артист - Название» и показывает зелёный тост с этим текстом. */
+function psfavCopyTitle(text) {
+  var ok = psfavCopyRaw(text);
+  psfavToast(ok ? 'Скопировано: ' + text : 'Не удалось скопировать название');
+  return ok;
+}
+/* Нативная кнопка «Скачать обложку» открывает системный диалог сохранения
+   с именем «Артист - Название.jpg». Повторяем это через File System Access API. */
+function psfavBlobToJpeg(blob) {
+  return new Promise(function (resolve, reject) {
+    var src = URL.createObjectURL(blob);
+    var img = new Image();
+    img.onload = function () {
+      try {
+        var canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth || 400;
+        canvas.height = img.naturalHeight || 400;
+        canvas.getContext('2d').drawImage(img, 0, 0);
+        canvas.toBlob(function (out) {
+          URL.revokeObjectURL(src);
+          if (out) resolve(out); else reject(new Error('toBlob'));
+        }, 'image/jpeg', 0.92);
+      } catch (e) {
+        URL.revokeObjectURL(src);
+        reject(e);
+      }
+    };
+    img.onerror = function () { URL.revokeObjectURL(src); reject(new Error('cover load')); };
+    img.src = src;
+  });
+}
+function psfavSaveCover(track, names) {
+  var url = coverSrc(track && track.coverUri, '400x400');
+  if (!url) { psfavToast('Не удалось сохранить обложку'); return false; }
+  var base = ((names ? names + ' - ' : '') + ((track && track.title) || 'Обложка'))
+    .replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim();
+  var fileName = (base || 'Обложка') + '.jpg';
+  function fail() { psfavToast('Не удалось сохранить обложку'); }
+  function write(handle) {
+    var getter = (api && api.net && typeof api.net.fetch === 'function') ? api.net.fetch.bind(api.net) : window.fetch.bind(window);
+    getter(url).then(function (res) {
+      if (!res || !res.ok) throw new Error('HTTP ' + (res && res.status));
+      return res.blob();
+    }).then(psfavBlobToJpeg).then(function (jpeg) {
+      return handle.createWritable().then(function (w) {
+        return w.write(jpeg).then(function () { return w.close(); });
+      });
+    }).then(function () { psfavToast('Обложка сохранена'); }).catch(fail);
+  }
+  try {
+    if (typeof window.showSaveFilePicker === 'function') {
+      window.showSaveFilePicker({
+        suggestedName: fileName,
+        types: [{ description: 'Изображения', accept: { 'image/jpeg': ['.jpg', '.jpeg'] } }]
+      }).then(write).catch(function (err) {
+        if (err && err.name === 'AbortError') return;
+        fail();
+      });
+      return true;
+    }
+  } catch (e) { warn('showSaveFilePicker', e); }
+  fail();
+  return false;
 }
 function psPlayVibe(trackId) {
   var c = api && api.client;
@@ -1248,6 +1339,24 @@ function fillRow(row, t, sizing) {
       ev.stopPropagation();
       if (psfavMenu && psfavMenu.__psfavAnchor === menuBtn) { psfavCloseMenu(); return; }
       psfavOpenMenu(menuBtn, { id: String(t.id), albumId: album && album.id, artistId: artists[0] && artists[0].id, href: trackHref, heart: heart });
+    }, true);
+  }
+  /* Кнопки, которые приложение показывает при наведении на строку. В клоне
+     строки их обработчики не сохраняются, поэтому повторяем действия сами. */
+  var copyTitleBtn = row.querySelector('button.copy-track-icon');
+  if (copyTitleBtn) {
+    copyTitleBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      psfavCopyTitle((names ? names + ' - ' : '') + title);
+    }, true);
+  }
+  var coverDlBtn = row.querySelector('button.cd-inline-icon');
+  if (coverDlBtn) {
+    coverDlBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      psfavSaveCover(t, names);
     }, true);
   }
   var coverPlay = row.querySelector('[data-test-id="PLAY_BUTTON_WITH_COVER"]');
