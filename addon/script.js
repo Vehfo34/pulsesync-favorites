@@ -14,7 +14,7 @@ var sizeGen = 0;
 var warnCount = 0;
 var state = {
   uid: null, token: null, kind: null, revision: 0, ids: {}, order: [], truncated: false, trackCount: 0, cover: null, meta: {}, favBlockBusy: false, title: PLAYLIST_TITLE,
-  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null, lastBlockTry: 0, blockRetry: 0, blockRetryTimer: null, warmed: [],
+  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null, lastBlockTry: 0, blockRetry: 0, blockRetryTimer: null, warmed: [], explicitIconTpl: null,
   likesIds: {}, likesOrder: [], likesRevision: 0, likesLoadedAt: 0, likesCount: 0, likesTruncated: false
 };
 
@@ -149,32 +149,6 @@ function isLikedId(trackId) {
   if (!state.likesLoadedAt) return null;
   return !!state.likesIds[id];
 }
-async function setLikedId(trackId, want) {
-  var id = String(trackId);
-  if (!state.likesLoadedAt) await loadLikes(true);
-  for (var attempt = 0; attempt < 3; attempt++) {
-    var idx = state.likesOrder.indexOf(id);
-    if (want && idx >= 0) return true;
-    if (!want && idx < 0) return true;
-    var diff = want
-      ? [{ op: 'insert', at: state.likesOrder.length, tracks: [{ id: id }] }]
-      : [{ op: 'delete', from: idx, to: idx + 1 }];
-    var res = null;
-    try {
-      res = await apiFetch('/users/' + state.uid + '/playlists/3/change-relative', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ diff: JSON.stringify(diff), revision: String(state.likesRevision) })
-      });
-    } catch (e) { warn('setLikedId', e); return false; }
-    if (res.status === 412) { await loadLikes(true); continue; }
-    if (!res.ok) { warn('setLikedId status', res.status); return false; }
-    await loadLikes(true);
-    var now = !!state.likesIds[id];
-    return now === want;
-  }
-  return false;
-}
 async function postDiff(diff, revision) {
   var kind = await resolveKind();
   if (!kind) return null;
@@ -234,7 +208,9 @@ async function toggle(trackId) {
     var wasIn = !!state.ids[id];
     var want = !wasIn;
     state.lockValue = want;
-    if (wasIn) delete state.ids[id]; else state.ids[id] = true;
+    /* Красим звезду через lockId/lockValue, а не правкой state.ids: addTrack
+       проверяет state.ids, чтобы не вставлять дубль, и оптимистичная запись
+       делала первый diff пустым — добавление уходило только со второй попытки. */
     paintAll();
     var retried = false;
     await (wasIn ? removeTrack(id) : addTrack(id));
@@ -615,7 +591,9 @@ function isOurMutation(rec) {
     for (var i = 0; i < nodes.length; i++) {
       var n = nodes[i];
       if (n.nodeType !== 1) return false;
-      var own = n.id === 'psfav-collection' || n.id === 'psfav-placeholder' || (n.hasAttribute && n.hasAttribute('data-psstar'));
+      var own = n.id === 'psfav-collection' || n.id === 'psfav-placeholder' || n.id === 'psfav-toast' ||
+        (n.hasAttribute && n.hasAttribute('data-psstar')) ||
+        (n.classList && n.classList.contains('psfav-menu'));
       if (!own) return false;
       seen = true;
     }
@@ -727,6 +705,7 @@ var definition = Object.freeze({
     try {
       if (api.router && typeof api.router.onChange === 'function') {
         offRoute = api.router.onChange(function () {
+          psfavCloseMenu();
           loadLikes(true);
           scheduleScan(0);
         });
@@ -746,7 +725,12 @@ var definition = Object.freeze({
       if (scanTimer) { window.clearTimeout(scanTimer); scanTimer = null; }
       if (state.blockRetryTimer) { window.clearTimeout(state.blockRetryTimer); state.blockRetryTimer = null; }
       if (blockRaf) { window.cancelAnimationFrame(blockRaf); blockRaf = 0; }
+      psfavCloseMenu();
       dropPlaceholder();
+      var ownBlock = document.getElementById('psfav-collection');
+      if (ownBlock && ownBlock.parentNode) ownBlock.parentNode.removeChild(ownBlock);
+      var ownToast = document.getElementById('psfav-toast');
+      if (ownToast && ownToast.parentNode) ownToast.parentNode.removeChild(ownToast);
       window.clearInterval(scanId);
       window.clearInterval(reloadId);
       window.removeEventListener('resize', onResize);
@@ -807,11 +791,14 @@ function applyFavPageParity() {
   if (!syncFavPageClass()) return;
   mirrorLikesMeta();
 }
-function pluralTracks(n) {
+function pluralRu(n, one, few, many) {
   var m10 = n % 10, m100 = n % 100;
-  if (m10 === 1 && m100 !== 11) return 'трек';
-  if (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20)) return 'трека';
-  return 'треков';
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20)) return few;
+  return many;
+}
+function pluralTracks(n) {
+  return pluralRu(n, 'трек', 'трека', 'треков');
 }
 function coverSrc(uri, size) {
   if (!uri) return '';
@@ -853,6 +840,8 @@ function metaSlim(t) {
     durationMs: t.durationMs || 0,
     coverUri: t.coverUri || '',
     liked: !!t.liked,
+    /* API отдаёт contentWarning: 'explicit' только у треков 18+. */
+    explicit: t.explicit === true || t.contentWarning === 'explicit',
     artists: (t.artists || []).map(function (a) { return { id: a && a.id, name: a && a.name }; }),
     albums: (t.albums || []).map(function (a) { return { id: a && a.id, title: a && a.title }; })
   };
@@ -904,8 +893,12 @@ function prefetchBlockMeta(force) {
     });
     saveMetaCache();
     var section = document.getElementById('psfav-collection');
-    if (section) applyBlockLikes(section, ids);
-    else if (isCollectionPage()) ensureCollectionBlock();
+    if (section) {
+      /* Перестраиваем не только сердечки: после догрузки метаданных
+         обновляются отметки 18+ и ссылки на исполнителей. */
+      fillCollectionSection(section, ids);
+      applyBlockLikes(section, ids);
+    } else if (isCollectionPage()) ensureCollectionBlock();
   }).catch(function (e) { warn('prefetchBlockMeta', e); });
 }
 async function fetchTracksMeta(ids) {
@@ -930,18 +923,6 @@ function psPlayTrack(trackId, albumId) {
     if (typeof p.refreshPlayerBar === 'function') { try { p.refreshPlayerBar(); } catch (e) {} }
     return true;
   } catch (e) { warn('playTrackById', e); return false; }
-}
-function psIsLiked(trackId) {
-  var p = psApi();
-  if (!p || typeof p.isTrackLiked !== 'function') return Promise.resolve(null);
-  try { return Promise.resolve(p.isTrackLiked(String(trackId))); } catch (e) { return Promise.resolve(null); }
-}
-function psSetLiked(trackId, want) {
-  var p = psApi();
-  if (!p) return Promise.resolve(false);
-  var fn = want ? p.likeTrack : p.unlikeTrack;
-  if (typeof fn !== 'function') return Promise.resolve(false);
-  try { return Promise.resolve(fn.call(p, String(trackId))); } catch (e) { warn('like', e); return Promise.resolve(false); }
 }
 /* likes через публичный API Яндекса: не зависит от контекста плеера */
 async function apiSetLiked(trackId, want) {
@@ -978,11 +959,6 @@ function paintHeart(heart, liked) {
   heart.setAttribute('aria-pressed', want ? 'true' : 'false');
   heart.setAttribute('aria-label', want ? 'Убрать из «Мне нравится»' : 'Добавить в «Мне нравится»');
   if (use) use.setAttribute('xlink:href', href);
-}
-function syncHeart(heart, trackId) {
-  psIsLiked(trackId).then(function (v) {
-    if (typeof v === 'boolean') paintHeart(heart, v);
-  }, function () {});
 }
 function reconcileLike(id, want, attempts) {
   if (!active) { delete likeOverrides[id]; return; }
@@ -1028,6 +1004,7 @@ function psfavCloseMenu() {
   psfavMenu = null;
   document.removeEventListener('click', psfavDocClick, true);
   document.removeEventListener('keydown', psfavEsc, true);
+  window.removeEventListener('scroll', psfavCloseMenu, true);
 }
 function psfavDocClick(ev) {
   if (!psfavMenu) return;
@@ -1248,7 +1225,23 @@ function psfavOpenMenu(anchor, ctx) {
     if (!psfavMenu) return;
     document.addEventListener('click', psfavDocClick, true);
     document.addEventListener('keydown', psfavEsc, true);
+    /* Нативное меню закрывается при прокрутке списка — иначе оно «висит»
+       на месте, пока строка-якорь уезжает. */
+    window.addEventListener('scroll', psfavCloseMenu, true);
   }, 0);
+}
+/* Значок 18+ из нативной строки: в шаблоне он может отсутствовать,
+   если строка-образец была без contentWarning. */
+function explicitIconTemplate() {
+  if (state.explicitIconTpl) return state.explicitIconTpl;
+  var icons = document.querySelectorAll('[data-test-id="TRACK_PLAYLIST"] [data-test-id="EXPLICIT_MARK_ICON"]');
+  for (var i = 0; i < icons.length; i++) {
+    /* Свои строки не годятся: в них значок мог быть вставлен из этого же шаблона. */
+    if (icons[i].closest && icons[i].closest('#psfav-collection')) continue;
+    state.explicitIconTpl = icons[i].cloneNode(true);
+    break;
+  }
+  return state.explicitIconTpl;
 }
 function fillRow(row, t, sizing) {
   var title = t.title || 'Трек';
@@ -1280,29 +1273,59 @@ function fillRow(row, t, sizing) {
       navTo(trackHref);
     }, true);
   }
+  /* Отметку 18+ и ссылки на исполнителей клонируем из нативной строки:
+     классы приложения меняются от версии к версии, и свои хэши быстро устаревают. */
+  var explicitIcon = row.querySelector('[data-test-id="EXPLICIT_MARK_ICON"]');
+  if (t.explicit === true) {
+    if (!explicitIcon) {
+      var iconTpl = explicitIconTemplate();
+      if (iconTpl && titleLink && titleLink.parentNode) titleLink.parentNode.insertBefore(iconTpl.cloneNode(true), titleLink.nextSibling);
+    }
+  } else if (explicitIcon && explicitIcon.parentNode) {
+    /* Пока метаданных нет (explicit === undefined), значок не показываем:
+       иначе строки-без-18+ унаследуют его от строки-шаблона. */
+    explicitIcon.parentNode.removeChild(explicitIcon);
+  }
   var artistsBox = row.querySelector('[class*="SeparatedArtists_root"]');
   if (artistsBox) {
+    var artistTpl = artistsBox.querySelector('[data-test-id="SEPARATED_ARTIST_TITLE"]');
     artistsBox.textContent = '';
     artists.forEach(function (a, i) {
       if (i) artistsBox.appendChild(document.createTextNode(', '));
-      var link = document.createElement('a');
-      link.className = 'buOTZq_TKQOVyjMLrXvB Meta_text__Y5uYH Meta_link__IFDBA';
+      var link;
+      var span;
+      if (artistTpl) {
+        link = artistTpl.cloneNode(true);
+        span = link.querySelector('span');
+        if (!span) { span = document.createElement('span'); link.appendChild(span); }
+      } else {
+        link = document.createElement('a');
+        link.className = 'Meta_text__Y5uYH Meta_link__IFDBA';
+        span = document.createElement('span');
+        span.className = 'Meta_text__Y5uYH';
+        link.appendChild(span);
+      }
       link.setAttribute('target', '_self');
       link.setAttribute('rel', '');
       link.setAttribute('href', '/artist?artistId=' + a.id);
       link.setAttribute('aria-label', 'Артист ' + a.name);
       link.setAttribute('data-test-id', 'SEPARATED_ARTIST_TITLE');
-      var span = document.createElement('span');
-      span.className = '_MWOVuZRvUQdXKTMcOPx Z_WIr2W8JU4MPQek3hgR _3_Mxw7Si7j2g4kWjlpR Meta_text__Y5uYH Meta_artistCaption__JESZi';
       span.textContent = a.name;
-      link.appendChild(span);
+      /* У клона нет React-обработчика ссылки — переход делаем сами. */
+      link.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (a && a.id) navTo('/artist?artistId=' + a.id);
+      }, true);
       artistsBox.appendChild(link);
     });
   }
   var duration = row.querySelector('[data-test-id="TRACK_DURATION"]');
   if (duration) {
     var secs = Math.round((Number(t.durationMs) || 0) / 1000);
-    duration.setAttribute('aria-label', ' ' + Math.floor(secs / 60) + ' минуты, ' + (secs % 60) + ' секунд.');
+    var mins = Math.floor(secs / 60), rest = secs % 60;
+    duration.setAttribute('aria-label', ' ' + mins + ' ' + pluralRu(mins, 'минута', 'минуты', 'минут') + ', ' +
+      rest + ' ' + pluralRu(rest, 'секунда', 'секунды', 'секунд') + '.');
     var inner = duration.querySelector('span[aria-hidden="true"]');
     if (inner) inner.textContent = fmtDuration(t.durationMs);
   }
@@ -1491,7 +1514,13 @@ function fillCollectionSection(section, ids) {
     cover.setAttribute('src', src);
     cover.setAttribute('srcset', src + ' 1x, ' + coverSrc(state.cover, '400x400') + ' 2x');
   }
-  var sig = ids.slice(0, 8).join(',') + '|' + count + '|' + (state.cover || '') + '|' + (state.title || '');
+  /* explicit входит в подпись: старый кэш метаданных мог не знать про 18+,
+     а подпись без него не дала бы перестроить строки после догрузки. */
+  var explicitSig = ids.slice(0, 8).map(function (id) {
+    var m = state.meta[String(id)];
+    return m && m.explicit === true ? '1' : (m && m.explicit === false ? '0' : '?');
+  }).join('');
+  var sig = ids.slice(0, 8).join(',') + '|' + count + '|' + (state.cover || '') + '|' + (state.title || '') + '|' + explicitSig;
   if (section.getAttribute('data-psfav-sig') === sig && section.querySelector('[data-psfav-row="1"]')) {
     applyBlockLikes(section, ids);
     return;
