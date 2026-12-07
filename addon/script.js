@@ -1141,7 +1141,7 @@ function psfavOpenMenu(anchor, ctx) {
     var link = ctx.albumId ? 'https://music.yandex.ru/album/' + ctx.albumId + '/track/' + ctx.id : 'https://music.yandex.ru/track/' + ctx.id;
     psfavCopyText(link);
   }, 'share_xxs'));
-  if (ctx.albumId) menu.appendChild(psfavMenuItem('Перейти к альбому', function () { navTo('/album/' + ctx.albumId); }, 'album_xxs'));
+  if (ctx.albumId) menu.appendChild(psfavMenuItem('Перейти к альбому', function () { navTo('/album?albumId=' + ctx.albumId); }, 'album_xxs'));
   if (ctx.artistId) menu.appendChild(psfavMenuItem('Перейти к исполнителю', function () { navTo('/artist?artistId=' + ctx.artistId); }, 'artist_xxs'));
   menu.appendChild(psfavMenuItem('Убрать из «Избранного»', function () { toggle(ctx.id); }, 'star'));
   document.body.appendChild(menu);
