@@ -15,6 +15,7 @@ var warnCount = 0;
 var state = {
   uid: null, token: null, kind: null, revision: 0, ids: {}, order: [], truncated: false, trackCount: 0, cover: null, meta: {}, favBlockBusy: false, title: PLAYLIST_TITLE,
   currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null, lastBlockTry: 0, blockRetry: 0, blockRetryTimer: null, warmed: [], explicitIconTpl: null,
+  isPlaying: false, lastPlayProbe: 0, playCls: null, panelReturn: null, panelReturnSeen: false,
   likesIds: {}, likesOrder: [], likesRevision: 0, likesLoadedAt: 0, likesCount: 0, likesTruncated: false
 };
 
@@ -314,6 +315,13 @@ function syncSpanSize(btn, template) {
   var size = templateSpanSize(template.querySelector('span'));
   if (size) applySpanSize(span, size.w, size.h);
 }
+/* Отметка «играет»: приложение держит на обложке слой PLAYING_ANIMATION и
+   переключает классы состояния. Клон строки должен сохранить этот слой, иначе
+   в блоке «Избранное» никогда не появится пульсирующая точка. */
+var PLAYING_NODE = '[data-test-id="PLAYING_ANIMATION"]';
+function isPlayingNode(el) {
+  try { return !!(el && el.matches && el.matches(PLAYING_NODE)); } catch (e) { return false; }
+}
 function stripPlayingState(row) {
   if (!row) return row;
   var nodes = [row].concat(Array.prototype.slice.call(row.querySelectorAll('*')));
@@ -324,15 +332,98 @@ function stripPlayingState(row) {
     el.removeAttribute('data-current');
     el.removeAttribute('data-playing');
     if (el.getAttribute && el.getAttribute('aria-current')) el.removeAttribute('aria-current');
+    if (isPlayingNode(el)) continue;
     var cls = el.getAttribute && el.getAttribute('class');
     if (cls && /playing|paused|current|_active/i.test(cls)) {
       el.setAttribute('class', cls.split(/\s+/).filter(function (c) { return !/playing|paused|current|_active/i.test(c); }).join(' '));
     }
   }
   Array.prototype.forEach.call(row.querySelectorAll('[class*="playing"], [class*="Playing"]'), function (n) {
+    if (isPlayingNode(n)) return;
     try { n.remove(); } catch (e) {}
   });
   return row;
+}
+/* Хэши в именах классов меняются от сборки к сборке, поэтому ищем актуальные
+   имена в таблицах стилей и только при неудаче падаем на известные. */
+function cssClassByPrefix(prefix) {
+  try {
+    var sheets = document.styleSheets;
+    for (var i = 0; i < sheets.length; i++) {
+      var rules;
+      try { rules = sheets[i].cssRules; } catch (e) { continue; }
+      if (!rules) continue;
+      for (var j = 0; j < rules.length; j++) {
+        var sel = (rules[j] && rules[j].selectorText) || '';
+        var pos = sel.indexOf('.' + prefix);
+        if (pos < 0) continue;
+        var m = /^[A-Za-z0-9_-]+/.exec(sel.slice(pos + 1));
+        if (m) return m[0];
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+function playClasses() {
+  if (state.playCls) return state.playCls;
+  state.playCls = {
+    rowCurrent: cssClassByPrefix('CommonTrack_root_current') || 'CommonTrack_root_current__MNrpS',
+    coverCurrent: cssClassByPrefix('PlayButtonWithCover_root_current') || 'PlayButtonWithCover_root_current__2QYEm',
+    coverPlaying: cssClassByPrefix('PlayButtonWithCover_root_playing') || 'PlayButtonWithCover_root_playing__tAgph',
+    animStop: cssClassByPrefix('PlayingAnimation_root_stopAnimation') || 'PlayingAnimation_root_stopAnimation__qOw_g',
+    animRoot: cssClassByPrefix('PlayingAnimation_root__') || 'PlayingAnimation_root__YrWz7',
+    animWrap: cssClassByPrefix('PlayButtonWithCover_playingAnimation') || 'PlayButtonWithCover_playingAnimation__HWuOW'
+  };
+  return state.playCls;
+}
+function applyPlayingRow(row, id) {
+  if (!row) return;
+  var cls = playClasses();
+  var current = !!(id && state.currentId && String(id) === String(state.currentId));
+  var playing = current && !!state.isPlaying;
+  try {
+    row.classList.toggle(cls.rowCurrent, current);
+    var cover = row.querySelector('[data-test-id="PLAY_BUTTON_WITH_COVER"]');
+    if (cover) {
+      cover.classList.toggle(cls.coverCurrent, current);
+      cover.classList.toggle(cls.coverPlaying, playing);
+    }
+    var anim = row.querySelector(PLAYING_NODE);
+    if (anim) {
+      if (!anim.classList.contains(cls.animRoot)) anim.classList.add(cls.animRoot);
+      if (!anim.classList.contains(cls.animWrap)) anim.classList.add(cls.animWrap);
+      anim.classList.toggle(cls.animStop, !playing);
+    }
+  } catch (e) {}
+}
+function applyPlayingRows() {
+  var section = document.getElementById('psfav-collection');
+  if (!section) return;
+  var rows = section.querySelectorAll('[data-psfav-row="1"]');
+  for (var i = 0; i < rows.length; i++) {
+    applyPlayingRow(rows[i], rows[i].getAttribute('data-pulsesync-track-id'));
+  }
+}
+function setPlayingState(value) {
+  var next = value === true;
+  if (state.isPlaying !== next) state.isPlaying = next;
+  applyPlayingRows();
+}
+function refreshPlayingState(force) {
+  if (!active) return;
+  var now = Date.now();
+  if (!force && now - state.lastPlayProbe < 1200) return;
+  state.lastPlayProbe = now;
+  var c = api && api.client;
+  if (!c || typeof c.isPlaying !== 'function') return;
+  try {
+    var res = c.isPlaying();
+    if (res && typeof res.then === 'function') {
+      res.then(function (v) { if (active) setPlayingState(v); }).catch(function () {});
+    } else {
+      setPlayingState(res);
+    }
+  } catch (e) {}
 }
 function pickTemplateRow(likes) {
   var rows = likes ? likes.querySelectorAll('[data-test-id="TRACK_PLAYLIST"]') : [];
@@ -565,6 +656,7 @@ function scan() {
     ensureVibeBarStar();
     ensureRowStars();
     ensureCollectionBlock();
+    if (isCollectionPage()) { refreshPlayingState(); applyPlayingRows(); }
   } catch (e) { warn('scan', e); }
 }
 function scheduleScan(delay) {
@@ -661,6 +753,7 @@ var definition = Object.freeze({
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - state.lastReload > 15000) reloadPlaylist();
       loadLikes(true);
+      refreshPlayingState(true);
       scheduleScan();
     };
     var onScroll = function () { scheduleScan(120); };
@@ -668,8 +761,16 @@ var definition = Object.freeze({
     window.addEventListener('scroll', onScroll, true);
     document.addEventListener('visibilitychange', onVisible);
     var offTrack = null;
+    var offPlay = null;
     var applyTrack = function (track) {
-      if (track && track.id) state.currentId = String(track.id);
+      if (track && track.id) {
+        var nextId = String(track.id);
+        if (state.currentId !== nextId) {
+          state.currentId = nextId;
+          applyPlayingRows();
+        }
+      }
+      refreshPlayingState(true);
     };
     try {
       var seed = api.client.getCurrentTrack();
@@ -679,6 +780,24 @@ var definition = Object.freeze({
     try {
       offTrack = api.client.onCurrentTrackChange(function (track) { applyTrack(track); scheduleScan(); });
     } catch (e) {}
+    /* Плеер сообщает о старте/паузе и смене трека — сразу красим строки блока,
+       не дожидаясь двухсекундного скана. */
+    try {
+      if (typeof api.client.onPlayerSnapshotChange === 'function') {
+        offPlay = api.client.onPlayerSnapshotChange(function (snap) {
+          if (!active) return;
+          if (snap && typeof snap === 'object') {
+            if (snap.track && snap.track.id) applyTrack(snap.track);
+            if (typeof snap.isPlaying === 'boolean') setPlayingState(snap.isPlaying);
+            else refreshPlayingState(true);
+            applyPlayingRows();
+          } else {
+            refreshPlayingState(true);
+          }
+        });
+      }
+    } catch (e) {}
+    refreshPlayingState(true);
     /* Клик по нативному сердечку (в блоке «Мне нравится», на странице плейлиста,
        в панели плеера) меняет лайк. Сразу ставим оптимистичное значение и
        перекрашиваем все сердечки, затем сверяемся с сервером. */
@@ -701,11 +820,40 @@ var definition = Object.freeze({
       }, 1500);
     };
     document.addEventListener('click', onHeartClick, true);
+    /* Панель «Трек» при закрытии крестиком или Escape должна возвращать на
+       страницу, с которой её открыли: маршрут панели рисует позади альбом. */
+    var onPanelClose = function (ev) {
+      if (!state.panelReturn) return;
+      var panel = document.querySelector('[data-test-id="TRACK_PAGE"]');
+      if (!panel) { state.panelReturn = null; return; }
+      var isClose = ev.type === 'click' && ev.target && ev.target.closest &&
+        ev.target.closest('[data-test-id="TRACK_PAGE_CLOSE_BUTTON"]');
+      var isEsc = ev.type === 'keydown' && ev.key === 'Escape' && !psfavMenu;
+      if (!isClose && !isEsc) return;
+      var back = state.panelReturn;
+      state.panelReturn = null;
+      state.panelReturnSeen = false;
+      window.setTimeout(function () {
+        if (!active) return;
+        if (currentUrl() !== back) navTo(back);
+      }, 220);
+    };
+    document.addEventListener('click', onPanelClose, true);
+    document.addEventListener('keydown', onPanelClose, true);
     var offRoute = null;
     try {
       if (api.router && typeof api.router.onChange === 'function') {
         offRoute = api.router.onChange(function () {
           psfavCloseMenu();
+          /* Если пользователь ушёл из панели «Трек» по внутренней ссылке,
+             возврат при следующем Escape уже не нужен. */
+          if (state.panelReturn) {
+            if (location.pathname.indexOf('/album/track') === 0) state.panelReturnSeen = true;
+            else if (state.panelReturnSeen) {
+              state.panelReturn = null;
+              state.panelReturnSeen = false;
+            }
+          }
           loadLikes(true);
           scheduleScan(0);
         });
@@ -737,8 +885,13 @@ var definition = Object.freeze({
       window.removeEventListener('scroll', onScroll, true);
       document.removeEventListener('visibilitychange', onVisible);
       if (offTrack) offTrack();
+      if (offPlay) { try { offPlay(); } catch (e) {} }
       if (offRoute) { try { offRoute(); } catch (e) {} }
       document.removeEventListener('click', onHeartClick, true);
+      document.removeEventListener('click', onPanelClose, true);
+      document.removeEventListener('keydown', onPanelClose, true);
+      state.panelReturn = null;
+      state.panelReturnSeen = false;
       Array.prototype.forEach.call(document.querySelectorAll('[data-psstar="1"]'), function (b) { b.remove(); });
       Array.prototype.forEach.call(document.querySelectorAll('[data-test-id="TRACK_PLAYLIST"]'), function (row) { try { delete row.__psstarStar; } catch (e) { row.__psstarStar = null; } });
       Array.prototype.forEach.call(document.querySelectorAll('[data-test-id="VIBE_PLAYERBAR"] button[aria-label="Выбор устройства"]'), function (c) { c.style.display = ''; });
@@ -996,6 +1149,20 @@ function navTo(href) {
   if (!href) return;
   try { if (api && api.router && typeof api.router.navigate === 'function') { api.router.navigate(href); return; } } catch (e) {}
   try { window.location.href = href; } catch (e) {}
+}
+function currentUrl() {
+  return location.pathname + location.search + location.hash;
+}
+/* Панель «Трек» в приложении открывается маршрутом /album/track?albumId=…&trackId=…
+   и рисуется поверх страницы альбома. Запоминаем, откуда пришли, чтобы после
+   закрытия панели вернуть пользователя обратно (как делает нативная панель). */
+function openTrackPanel(href) {
+  if (!href) return;
+  if (href.indexOf('/album/track?') === 0 && location.pathname.indexOf('/album/track') !== 0) {
+    state.panelReturn = currentUrl();
+    state.panelReturnSeen = false;
+  }
+  navTo(href);
 }
 /* ---- собственное «…» меню строки (нативное из аддона недоступно) ---- */
 var psfavMenu = null;
@@ -1259,10 +1426,10 @@ function fillRow(row, t, sizing) {
     }
     coverImg.setAttribute('alt', 'Трек ' + title);
   }
+  var album = (t.albums && t.albums[0]) || null;
+  var trackHref = album && album.id ? '/album/track?albumId=' + album.id + '&trackId=' + t.id : '/track/' + t.id;
   var titleLink = row.querySelector('[data-test-id="TRACK_TITLE"]');
   if (titleLink) {
-    var album = (t.albums && t.albums[0]) || null;
-    var trackHref = album && album.id ? '/album/track?albumId=' + album.id + '&trackId=' + t.id : '/track/' + t.id;
     titleLink.setAttribute('aria-label', 'Трек ' + title + ' ');
     titleLink.setAttribute('href', trackHref);
     var titleSpan = titleLink.querySelector('span');
@@ -1270,7 +1437,7 @@ function fillRow(row, t, sizing) {
     titleLink.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
-      navTo(trackHref);
+      openTrackPanel(trackHref);
     }, true);
   }
   /* Отметку 18+ и ссылки на исполнителей клонируем из нативной строки:
@@ -1382,14 +1549,25 @@ function fillRow(row, t, sizing) {
       psfavSaveCover(t, names);
     }, true);
   }
-  var coverPlay = row.querySelector('[data-test-id="PLAY_BUTTON_WITH_COVER"]');
-  if (coverPlay) {
-    coverPlay.addEventListener('click', function (ev) {
+  /* Как в нативной строке: клик по обложке вне кнопки play открывает панель
+     «Трек», а играет только сама кнопка play. */
+  var playBtn = row.querySelector('[data-test-id="PLAY_BUTTON"]');
+  if (playBtn) {
+    playBtn.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
       psPlayTrack(t.id, album && album.id);
     }, true);
   }
+  /* Клик по свободному месту строки (обложка, фон, текст без ссылки) открывает
+     нативную боковую панель «Трек». У нативной строки это делает CommonTrack. */
+  row.addEventListener('click', function (ev) {
+    if (ev.defaultPrevented) return;
+    var target = ev.target;
+    if (target && target.closest && target.closest('button, a, [role="button"], [data-psstar], [data-psfav-heart]')) return;
+    ev.preventDefault();
+    openTrackPanel(trackHref);
+  }, false);
   return row;
 }
 /* Одни и те же треки встречаются и в «Мне нравится», и в нашем блоке:
@@ -1523,6 +1701,7 @@ function fillCollectionSection(section, ids) {
   var sig = ids.slice(0, 8).join(',') + '|' + count + '|' + (state.cover || '') + '|' + (state.title || '') + '|' + explicitSig;
   if (section.getAttribute('data-psfav-sig') === sig && section.querySelector('[data-psfav-row="1"]')) {
     applyBlockLikes(section, ids);
+    applyPlayingRows();
     return;
   }
   section.setAttribute('data-psfav-sig', sig);
@@ -1543,6 +1722,7 @@ function fillCollectionSection(section, ids) {
   }
   finishStars(sizing);
   section.setAttribute('data-psfav-count', String(shown));
+  applyPlayingRows();
 }
 /* Место под блок резервируем сразу, в том же кадре, где появилась секция «Мне нравится»:
    иначе следующий блок («Мой 2026») сначала стоит на этом месте, а потом резко уезжает вниз. */
