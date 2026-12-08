@@ -1,4 +1,9 @@
-/* PulseSync addon "Избранное": star button that adds/removes the current track in the user's playlist. */
+/* PulseSync addon "Избранное": star button that adds/removes the current track in the user's playlist.
+   Аддон работает как legacy-скрипт PulseSync: исполняется в main world страницы
+   Яндекс Музыки. Только оттуда доступна нативная панель «Трек» и мост
+   window.pulsesyncApi с клиентом плеера. */
+(function () {
+'use strict';
 var PLAYLIST_UUID = '84e5c834-ff22-d020-a657-5aaf1ce5a44e';
 var PLAYLIST_TITLE = 'Избранное';
 var STAR_D = 'M12 2.3l3.05 6.19 6.83 1-4.94 4.82 1.17 6.8L12 17.9l-6.11 3.21 1.17-6.8-4.94-4.82 6.83-1z';
@@ -15,7 +20,7 @@ var warnCount = 0;
 var state = {
   uid: null, token: null, kind: null, revision: 0, ids: {}, order: [], truncated: false, trackCount: 0, cover: null, meta: {}, favBlockBusy: false, title: PLAYLIST_TITLE,
   currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null, lastBlockTry: 0, blockRetry: 0, blockRetryTimer: null, warmed: [], explicitIconTpl: null,
-  isPlaying: false, lastPlayProbe: 0, playCls: null, panelReturn: null, panelReturnSeen: false,
+  isPlaying: false, lastPlayProbe: 0, playCls: null, rootStore: null, playToken: 0,
   likesIds: {}, likesOrder: [], likesRevision: 0, likesLoadedAt: 0, likesCount: 0, likesTruncated: false
 };
 
@@ -820,40 +825,11 @@ var definition = Object.freeze({
       }, 1500);
     };
     document.addEventListener('click', onHeartClick, true);
-    /* Панель «Трек» при закрытии крестиком или Escape должна возвращать на
-       страницу, с которой её открыли: маршрут панели рисует позади альбом. */
-    var onPanelClose = function (ev) {
-      if (!state.panelReturn) return;
-      var panel = document.querySelector('[data-test-id="TRACK_PAGE"]');
-      if (!panel) { state.panelReturn = null; return; }
-      var isClose = ev.type === 'click' && ev.target && ev.target.closest &&
-        ev.target.closest('[data-test-id="TRACK_PAGE_CLOSE_BUTTON"]');
-      var isEsc = ev.type === 'keydown' && ev.key === 'Escape' && !psfavMenu;
-      if (!isClose && !isEsc) return;
-      var back = state.panelReturn;
-      state.panelReturn = null;
-      state.panelReturnSeen = false;
-      window.setTimeout(function () {
-        if (!active) return;
-        if (currentUrl() !== back) navTo(back);
-      }, 220);
-    };
-    document.addEventListener('click', onPanelClose, true);
-    document.addEventListener('keydown', onPanelClose, true);
     var offRoute = null;
     try {
       if (api.router && typeof api.router.onChange === 'function') {
         offRoute = api.router.onChange(function () {
           psfavCloseMenu();
-          /* Если пользователь ушёл из панели «Трек» по внутренней ссылке,
-             возврат при следующем Escape уже не нужен. */
-          if (state.panelReturn) {
-            if (location.pathname.indexOf('/album/track') === 0) state.panelReturnSeen = true;
-            else if (state.panelReturnSeen) {
-              state.panelReturn = null;
-              state.panelReturnSeen = false;
-            }
-          }
           loadLikes(true);
           scheduleScan(0);
         });
@@ -888,10 +864,6 @@ var definition = Object.freeze({
       if (offPlay) { try { offPlay(); } catch (e) {} }
       if (offRoute) { try { offRoute(); } catch (e) {} }
       document.removeEventListener('click', onHeartClick, true);
-      document.removeEventListener('click', onPanelClose, true);
-      document.removeEventListener('keydown', onPanelClose, true);
-      state.panelReturn = null;
-      state.panelReturnSeen = false;
       Array.prototype.forEach.call(document.querySelectorAll('[data-psstar="1"]'), function (b) { b.remove(); });
       Array.prototype.forEach.call(document.querySelectorAll('[data-test-id="TRACK_PLAYLIST"]'), function (row) { try { delete row.__psstarStar; } catch (e) { row.__psstarStar = null; } });
       Array.prototype.forEach.call(document.querySelectorAll('[data-test-id="VIBE_PLAYERBAR"] button[aria-label="Выбор устройства"]'), function (c) { c.style.display = ''; });
@@ -901,8 +873,9 @@ var definition = Object.freeze({
     };
   }
 });
-window.__PULSESYNC_ADDON_QUEUE__ = window.__PULSESYNC_ADDON_QUEUE__ || [];
-window.__PULSESYNC_ADDON_QUEUE__.push(function () { return definition; });
+/* Регистрация через очередь нужна только web-аддону в изолированном мире.
+   Здесь скрипт исполняется в main world, поэтому активируем его напрямую
+   (см. psfavBoot в конце файла). */
 /* ---------------- collection block: «Избранное» ---------------- */
 var FAV_HREF = '/playlists?playlistUuid=' + PLAYLIST_UUID;
 function isCollectionPage() {
@@ -1067,15 +1040,70 @@ async function fetchTracksMeta(ids) {
 function psApi() {
   try { return window.pulsesyncApi || null; } catch (e) { return null; }
 }
-function psPlayTrack(trackId, albumId) {
-  var p = psApi();
-  if (!p || typeof p.playTrackById !== 'function') return false;
+function queueMeta(item) {
+  return (item && item.entity && item.entity.entityData && item.entity.entityData.meta) || null;
+}
+function queueIds(q) {
+  var ids = [];
+  for (var i = 0; i < (q || []).length; i++) {
+    var m = queueMeta(q[i]);
+    if (m && m.id != null) ids.push(String(m.id));
+  }
+  return ids;
+}
+/* Очередь «Избранного» повторяет порядок плейлиста. Сверяем начало очереди
+   с первыми треками плейлиста: так отличаем контекст «Избранного» от альбома
+   или случайной подборки. */
+function queueIsFavorites(q) {
+  var ids = queueIds(q);
+  if (ids.length < 5 || !state.order.length) return false;
+  var n = Math.min(ids.length, state.order.length, 12);
+  for (var i = 0; i < n; i++) if (ids[i] !== state.order[i]) return false;
+  return true;
+}
+function queueHasTrack(q, trackId) {
+  var target = String(trackId);
+  var ids = queueIds(q);
+  for (var i = 0; i < ids.length; i++) if (ids[i] === target) return true;
+  return false;
+}
+function psDelay(ms) {
+  return new Promise(function (resolve) { window.setTimeout(resolve, ms); });
+}
+/* Запуск из блока «Избранное» должен идти в контексте плейлиста, иначе
+   следующий трек выбирается приложением из чужой очереди. Контекст
+   создаём один раз, затем просто переключаем трек внутри него. */
+async function psPlayInFavorites(trackId, albumId) {
+  var c = (api && api.client) || null;
+  if (!c || typeof c.playTrackById !== 'function') return;
+  var token = ++state.playToken;
+  var q = null;
+  try { q = await c.getQueue(); } catch (e) { q = null; }
+  if (token !== state.playToken) return;
+  if (!queueIsFavorites(q)) {
+    try {
+      if (typeof c.playPlaylistById === 'function') {
+        await c.playPlaylistById('2014001684:1002', { uuid: PLAYLIST_UUID });
+      }
+    } catch (e) { warn('playPlaylistById', e); }
+    for (var i = 0; i < 24 && token === state.playToken; i++) {
+      await psDelay(120);
+      try { q = await c.getQueue(); } catch (e) { q = null; }
+      if (queueIsFavorites(q) && queueHasTrack(q, trackId)) break;
+    }
+  }
+  if (token !== state.playToken) return;
   try {
-    if (albumId) p.playTrackById(String(trackId), { albumId: String(albumId) });
-    else p.playTrackById(String(trackId));
-    if (typeof p.refreshPlayerBar === 'function') { try { p.refreshPlayerBar(); } catch (e) {} }
-    return true;
-  } catch (e) { warn('playTrackById', e); return false; }
+    if (queueHasTrack(q, trackId)) await c.playTrackById(String(trackId));
+    else if (albumId) await c.playTrackById(String(trackId), { albumId: String(albumId) });
+    else await c.playTrackById(String(trackId));
+    if (typeof c.refreshPlayerBar === 'function') { try { c.refreshPlayerBar(); } catch (e) {} }
+  } catch (e) { warn('playTrackById', e); }
+}
+function psPlayTrack(trackId, albumId) {
+  if (!api || !api.client) return false;
+  psPlayInFavorites(trackId, albumId);
+  return true;
 }
 /* likes через публичный API Яндекса: не зависит от контекста плеера */
 async function apiSetLiked(trackId, want) {
@@ -1143,26 +1171,72 @@ async function toggleHeart(heart, trackId) {
     return;
   }
   window.setTimeout(function () { reconcileLike(id, want, 5); }, 1500);
-  try { var p = psApi(); if (p && typeof p.refreshPlayerBar === 'function') p.refreshPlayerBar(); } catch (e) {}
+  try { var c = api && api.client; if (c && typeof c.refreshPlayerBar === 'function') c.refreshPlayerBar(); } catch (e) {}
 }
 function navTo(href) {
   if (!href) return;
   try { if (api && api.router && typeof api.router.navigate === 'function') { api.router.navigate(href); return; } } catch (e) {}
   try { window.location.href = href; } catch (e) {}
 }
-function currentUrl() {
-  return location.pathname + location.search + location.hash;
-}
-/* Панель «Трек» в приложении открывается маршрутом /album/track?albumId=…&trackId=…
-   и рисуется поверх страницы альбома. Запоминаем, откуда пришли, чтобы после
-   закрытия панели вернуть пользователя обратно (как делает нативная панель). */
-function openTrackPanel(href) {
-  if (!href) return;
-  if (href.indexOf('/album/track?') === 0 && location.pathname.indexOf('/album/track') !== 0) {
-    state.panelReturn = currentUrl();
-    state.panelReturnSeen = false;
+/* Панель «Трек» — внутреннее состояние приложения. Из main world доступен
+   корневой store (находим его через React-fiber): track.open({trackId, albumId})
+   открывает панель, не меняя маршрут. Позади остаётся текущая страница —
+   ровно как при клике по нативной строке «Мне нравится». */
+function psfavFindRootStore() {
+  if (state.rootStore && state.rootStore.track && typeof state.rootStore.track.open === 'function') {
+    return state.rootStore;
   }
-  navTo(href);
+  try {
+    var el = document.querySelector('main') || document.body;
+    if (!el) return null;
+    var keys = Object.keys(el);
+    var fiberKey = null;
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i].indexOf('__reactFiber$') === 0) { fiberKey = keys[i]; break; }
+    }
+    if (!fiberKey) return null;
+    var top = el[fiberKey];
+    var guard = 0;
+    while (top && top.return && guard++ < 200) top = top.return;
+    if (!top) return null;
+    var found = null;
+    var check = function (o) {
+      if (found || !o || typeof o !== 'object') return;
+      try {
+        var names = Object.getOwnPropertyNames(o);
+        if (names.indexOf('collection') >= 0 && names.indexOf('sonataState') >= 0 && names.indexOf('track') >= 0) found = o;
+      } catch (e) {}
+    };
+    var visit = function (f, depth) {
+      if (!f || found || depth > 220) return;
+      check(f.memoizedProps);
+      var s = f.memoizedState, h = 0;
+      while (s && h < 25) { check(s.memoizedState); s = s.next; h++; }
+      visit(f.child, depth + 1);
+      visit(f.sibling, depth);
+    };
+    visit(top, 0);
+    if (found) state.rootStore = found;
+    return found;
+  } catch (e) { warn('findRootStore', e); return null; }
+}
+function openTrackPanel(href) {
+  if (!href) return false;
+  var tm = /[?&]trackId=(\d+)/.exec(href) || /^\/track\/(\d+)/.exec(href);
+  var am = /[?&]albumId=(\d+)/.exec(href);
+  if (tm && am) {
+    var store = psfavFindRootStore();
+    if (store && store.track && typeof store.track.open === 'function') {
+      try {
+        store.track.open({ trackId: tm[1], albumId: Number(am[1]) });
+        return true;
+      } catch (e) { warn('track.open', e); }
+    }
+  }
+  /* Без альбома store не умеет открыть панель: ведём на страницу трека,
+     чтобы позади панели не оказывалась чужая страница альбома. */
+  navTo(tm ? '/track/' + tm[1] : href);
+  return false;
 }
 /* ---- собственное «…» меню строки (нативное из аддона недоступно) ---- */
 var psfavMenu = null;
@@ -1853,3 +1927,71 @@ async function ensureCollectionBlock() {
     }
   } catch (e) { warn('ensureCollectionBlock', e); }
 }
+/* ---------------- main-world bootstrap ---------------- */
+/* Legacy-скрипт PulseSync получает не SDK-объект изолированного рантайма, а
+   мост window.pulsesyncApi. Собираем из него тот же набор, которым пользуется
+   аддон: client, router, notifications, logger, downloads и toasts. */
+function psfavShim(p) {
+  return {
+    client: p.client,
+    router: {
+      navigate: function (href) {
+        try { return p.navigate(String(href)); } catch (e) { try { window.location.href = href; } catch (e2) {} }
+      },
+      onChange: function (cb) {
+        try { return p.onRouteChange(cb); } catch (e) { return function () {}; }
+      }
+    },
+    notifications: {
+      error: function (msg) {
+        try {
+          if (typeof p.showNotification === 'function') p.showNotification(String(msg), 'error', undefined, 'pulsesync-favorites');
+          else if (typeof p.showToast === 'function') p.showToast(String(msg), {}, 'pulsesync-favorites');
+        } catch (e) {}
+      }
+    },
+    logger: {
+      warn: function () {
+        try { (console.warn || console.log).apply(console, arguments); } catch (e) {}
+      }
+    },
+    net: null,
+    downloads: {
+      track: function (trackId, opts) {
+        try {
+          return p.startTrackDownloads([String(trackId)], { mode: (opts && opts.mode) || 'file' }, 'pulsesync-favorites');
+        } catch (e) { return Promise.reject(e); }
+      }
+    },
+    toasts: {
+      show: function (text) {
+        try { p.showToast(String(text), {}, 'pulsesync-favorites'); } catch (e) {}
+      }
+    }
+  };
+}
+function psfavStart(p) {
+  if (window.__psfavMainStarted) return;
+  window.__psfavMainStarted = true;
+  Promise.resolve()
+    .then(function () { return definition.activate(psfavShim(p)); })
+    .catch(function (e) {
+      try { console.error('[psfav] activate failed', e); } catch (e2) {}
+    });
+}
+(function psfavBoot() {
+  if (window.__psfavMainBoot) return;
+  window.__psfavMainBoot = true;
+  var tries = 0;
+  (function wait() {
+    var p = null;
+    try { p = window.pulsesyncApi; } catch (e) {}
+    if (p && p.client && document.body) { psfavStart(p); return; }
+    if (tries++ > 1200) {
+      try { console.warn('[psfav] pulsesyncApi is not ready'); } catch (e2) {}
+      return;
+    }
+    window.setTimeout(wait, 50);
+  })();
+})();
+})();

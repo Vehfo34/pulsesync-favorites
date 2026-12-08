@@ -2,11 +2,11 @@
     "id": "pulsesync-favorites",
     "name": "Избранное",
     "description": "Звезда рядом с лайком, блок «Избранное» в «Коллекции» и страница «Избранное» как «Мне нравится»: добавляет и убирает трек в плейлисте «Избранное».",
-    "version": "2.4.8",
+    "version": "2.5.0",
     "author": [
         "lead"
     ],
-    "type": "web-addon",
+    "type": "script",
     "image": "",
     "banner": "",
     "preview": "",
@@ -23,13 +23,6 @@
         "https://api.music.yandex.net"
     ],
     "supportedVersions": [],
-    "requirements": {
-        "minHostApi": 1,
-        "capabilities": [
-            "lifecycle-v1",
-            "async-start-v1"
-        ]
-    },
     "fromPext": false,
     "installSource": "local"
 }
