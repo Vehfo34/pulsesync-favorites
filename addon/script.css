@@ -38,8 +38,11 @@ html.psfav-mirror-likes [class*="PageHeaderPlaylist_trailerControl"] {
 .psfav-menu {
   position: fixed;
   z-index: 100000;
-  min-width: 275px;
-  max-width: 360px;
+  width: 275px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overflow-x: hidden;
   background: rgba(26, 26, 26, .7);
   -webkit-backdrop-filter: blur(14px);
   backdrop-filter: blur(14px);
@@ -47,13 +50,16 @@ html.psfav-mirror-likes [class*="PageHeaderPlaylist_trailerControl"] {
   box-shadow: 0 1px 20px rgba(0, 0, 0, .48);
   padding: 8px;
   color: rgba(255, 255, 255, .5);
-  font-family: inherit;
+  font-family: "YS Text", sans-serif;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 21px;
   -webkit-font-smoothing: antialiased;
+  box-sizing: border-box;
 }
 .psfav-menu-item {
   display: flex;
   align-items: center;
-  gap: 10px;
   width: 100%;
   text-align: left;
   background: transparent;
@@ -61,13 +67,18 @@ html.psfav-mirror-likes [class*="PageHeaderPlaylist_trailerControl"] {
   border-radius: 8px;
   padding: 8px;
   color: rgba(255, 255, 255, .5);
+  font-family: inherit;
   font-size: 14px;
   font-weight: 500;
   line-height: 20px;
   cursor: pointer;
   white-space: nowrap;
+  box-sizing: border-box;
 }
-.psfav-menu-item:hover { background: rgba(255, 255, 255, .1); color: #fff; }
-.psfav-menu-icon { flex: 0 0 20px; width: 20px; height: 20px; color: inherit; fill: currentColor; }
-.psfav-menu-item:hover .psfav-menu-icon { color: #fff; }
+.psfav-menu-item:hover,
+.psfav-menu-item:focus-visible { background: rgba(255, 255, 255, .1); color: #fff; outline: none; }
+.psfav-menu-item:active { background: rgba(255, 255, 255, .15); }
+.psfav-menu-icon { flex: 0 0 20px; width: 20px; height: 20px; margin-right: 10px; color: inherit; fill: currentColor; }
+.psfav-menu-arrow { flex: 0 0 20px; width: 20px; height: 20px; margin: 0 0 0 auto; color: inherit; fill: currentColor; }
 .psfav-menu-label { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; }
+.psfav-submenu { width: 275px; }
