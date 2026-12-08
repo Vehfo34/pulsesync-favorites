@@ -4,8 +4,9 @@
    window.pulsesyncApi с клиентом плеера. */
 (function () {
 'use strict';
-var PLAYLIST_UUID = '84e5c834-ff22-d020-a657-5aaf1ce5a44e';
 var PLAYLIST_TITLE = 'Избранное';
+var PLAYLIST_STORE_KEY = 'psfav:playlist:v1';
+var REFRESH_MS = 30000;
 var STAR_D = 'M12 2.3l3.05 6.19 6.83 1-4.94 4.82 1.17 6.8L12 17.9l-6.11 3.21 1.17-6.8-4.94-4.82 6.83-1z';
 var SVG_NS = 'http://www.w3.org/2000/svg';
 var API = 'https://api.music.yandex.net';
@@ -18,7 +19,7 @@ var lastScanAt = 0;
 var sizeGen = 0;
 var warnCount = 0;
 var state = {
-  uid: null, token: null, kind: null, revision: 0, ids: {}, order: [], truncated: false, trackCount: 0, cover: null, meta: {}, favBlockBusy: false, title: PLAYLIST_TITLE,
+  uid: null, token: null, kind: null, uuid: null, revision: 0, ids: {}, order: [], truncated: false, trackCount: 0, cover: null, meta: {}, favBlockBusy: false, title: PLAYLIST_TITLE,
   currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null, lastBlockTry: 0, blockRetry: 0, blockRetryTimer: null, warmed: [], explicitIconTpl: null,
   isPlaying: false, lastPlayProbe: 0, playCls: null, rootStore: null, playToken: 0,
   playlistsCache: null, playlistsLoading: false,
@@ -41,7 +42,29 @@ function readCreds() {
     var o = JSON.parse(window.localStorage.getItem('oauth') || 'null');
     var u = JSON.parse(window.localStorage.getItem('ymUid') || 'null');
     state.token = o && o.value ? String(o.value) : state.token;
-    state.uid = u && u.value ? String(u.value) : state.uid;
+    var uid = u && u.value != null ? String(u.value) : null;
+    if (uid) {
+      if (state.uid && uid !== String(state.uid)) {
+        state.kind = null;
+        state.uuid = null;
+        state.title = PLAYLIST_TITLE;
+        state.playlistsCache = null;
+        state.ids = {};
+        state.order = [];
+        state.revision = 0;
+        state.trackCount = 0;
+        state.cover = null;
+        state.truncated = false;
+        state.likesIds = {};
+        state.likesOrder = [];
+        state.likesRevision = 0;
+        state.likesLoadedAt = 0;
+        state.likesCount = 0;
+        state.likesTruncated = false;
+        likeOverrides = {};
+      }
+      state.uid = uid;
+    }
   } catch (e) {}
   return !!(state.token && state.uid);
 }
@@ -57,32 +80,99 @@ function apiFetch(path, opts, isRetry) {
     readCreds();
     var retryInit = {};
     Object.keys(init).forEach(function (k) { retryInit[k] = init[k]; });
-    retryInit.headers = { Authorization: 'OAuth ' + state.token };
+    retryInit.headers = {};
+    Object.keys(headers).forEach(function (k) { retryInit.headers[k] = headers[k]; });
+    retryInit.headers.Authorization = 'OAuth ' + state.token;
     return window.fetch(API + path, retryInit);
   });
 }
-async function resolveKind(force) {
-  if (state.kind && !force) return state.kind;
-  if (force) state.kind = null;
-  if (!readCreds()) return null;
+/* «Избранное» больше не привязано к одному аккаунту: UUID запоминаем
+   в localStorage, чтобы переименование плейлиста не создавало новый.
+   Если плейлиста нет ни по UUID, ни по названию, создаём приватный. */
+function favUuidMap() {
   try {
+    var obj = JSON.parse(window.localStorage.getItem(PLAYLIST_STORE_KEY) || 'null');
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch (e) { return {}; }
+}
+function storedFavUuid() {
+  if (!state.uid) return null;
+  return favUuidMap()[String(state.uid)] || null;
+}
+function rememberFavUuid(uuid) {
+  if (!state.uid || !uuid) return;
+  try {
+    var map = favUuidMap();
+    if (map[String(state.uid)] === uuid) return;
+    map[String(state.uid)] = String(uuid);
+    window.localStorage.setItem(PLAYLIST_STORE_KEY, JSON.stringify(map));
+  } catch (e) {}
+}
+function ownPlaylist(p) {
+  return !p.owner || p.owner.uid == null || String(p.owner.uid) === String(state.uid);
+}
+var favCreating = null;
+function createFavoritesPlaylist() {
+  if (favCreating) return favCreating;
+  favCreating = apiFetch('/users/' + state.uid + '/playlists/create?visibility=private&title=' + encodeURIComponent(PLAYLIST_TITLE), {
+    method: 'POST'
+  }).then(function (res) {
+    if (!res.ok) { warn('createFavorites status', res.status); return null; }
+    return res.json();
+  }).then(function (json) {
+    var p = json && json.result;
+    if (!p || p.kind == null) return null;
+    if (p.playlistUuid) return p;
+    return apiFetch('/users/' + state.uid + '/playlists/' + p.kind).then(function (res) {
+      if (!res.ok) return p;
+      return res.json().then(function (json2) { return (json2 && json2.result) || p; });
+    });
+  }).catch(function (e) { warn('createFavorites', e); return null; }).then(function (p) {
+    favCreating = null;
+    if (p && p.kind != null) {
+      state.playlistsCache = null;
+      if (p.playlistUuid) rememberFavUuid(p.playlistUuid);
+    }
+    return p;
+  });
+  return favCreating;
+}
+var favResolving = null;
+function resolveKind(force) {
+  readCreds();
+  if (state.kind && state.uuid && !force) return Promise.resolve(state.kind);
+  if (favResolving) return favResolving;
+  favResolving = (async function () {
+    if (force) { state.kind = null; state.uuid = null; }
+    if (!readCreds()) return null;
     var res = await apiFetch('/users/' + state.uid + '/playlists/list');
+    if (!res.ok) { warn('resolveKind status', res.status); return null; }
     var json = await res.json();
     var list = (json && json.result) || [];
+    var remembered = storedFavUuid();
+    var byUuid = null, byTitle = null;
     for (var i = 0; i < list.length; i++) {
-      if (list[i] && list[i].playlistUuid === PLAYLIST_UUID) { state.kind = String(list[i].kind); return state.kind; }
+      var p = list[i];
+      if (!p || p.kind == null || String(p.kind) === '3') continue;
+      if (!ownPlaylist(p)) continue;
+      if (remembered && p.playlistUuid === remembered && !byUuid) byUuid = p;
+      if (!byTitle && p.title && String(p.title).trim() === PLAYLIST_TITLE && !p.generatedPlaylistType) byTitle = p;
     }
-    for (var j = 0; j < list.length; j++) {
-      var p = list[j];
-      if (!p || !p.title) continue;
-      if (String(p.title).trim() !== PLAYLIST_TITLE) continue;
-      if (p.owner && p.owner.uid && String(p.owner.uid) !== String(state.uid)) continue;
-      state.kind = String(p.kind);
-      warn('playlist resolved by title', p.kind);
-      return state.kind;
+    var found = byUuid || byTitle;
+    if (!found) found = await createFavoritesPlaylist();
+    if (!found || found.kind == null) return null;
+    state.kind = String(found.kind);
+    if (found.playlistUuid) {
+      state.uuid = String(found.playlistUuid);
+      rememberFavUuid(state.uuid);
     }
-  } catch (e) { warn('resolveKind', e); }
-  return null;
+    if (found.title) state.title = String(found.title);
+    return state.kind;
+  })().catch(function (e) { warn('resolveKind', e); return null; }).then(function (kind) {
+    favResolving = null;
+    return kind;
+  });
+  return favResolving;
 }
 async function reloadPlaylist(silent) {
   try {
@@ -99,6 +189,10 @@ async function reloadPlaylist(silent) {
     try { json = await res.json(); } catch (e) { return false; }
     var r = json && json.result;
     if (!r) return false;
+    if (r.playlistUuid) {
+      state.uuid = String(r.playlistUuid);
+      rememberFavUuid(state.uuid);
+    }
     state.revision = r.revision || 0;
     var order = [];
     var ids = {};
@@ -770,11 +864,11 @@ var definition = Object.freeze({
       if (!active || document.hidden) return;
       reloadPlaylist();
       loadLikes(true);
-    }, 15000);
+    }, REFRESH_MS);
     var onResize = function () { sizeGen++; state.rowStarSize = null; state.rowStarRight = null; scheduleScan(); };
     var onVisible = function () {
       if (document.visibilityState !== 'visible') return;
-      if (Date.now() - state.lastReload > 15000) reloadPlaylist();
+      if (Date.now() - state.lastReload > REFRESH_MS) reloadPlaylist();
       loadLikes(true);
       refreshPlayingState(true);
       scheduleScan();
@@ -895,7 +989,9 @@ var definition = Object.freeze({
    Здесь скрипт исполняется в main world, поэтому активируем его напрямую
    (см. psfavBoot в конце файла). */
 /* ---------------- collection block: «Избранное» ---------------- */
-var FAV_HREF = '/playlists?playlistUuid=' + PLAYLIST_UUID;
+function favHref() {
+  return state.uuid ? '/playlists?playlistUuid=' + state.uuid : '/collection';
+}
 function isCollectionPage() {
   return location.pathname === '/collection' || location.pathname.indexOf('/collection/') === 0;
 }
@@ -904,8 +1000,9 @@ function isCollectionPage() {
    (лайк плейлиста, закреп, трейлер, загрузку трека, правку обложки/названия/
    описания), а строку «обновил плейлист» заменяет на имя владельца. */
 function isFavPlaylistPage() {
-  if (location.pathname === '/playlists/' + PLAYLIST_UUID) return true;
-  if (location.pathname === '/playlists' && location.search.indexOf('playlistUuid=' + PLAYLIST_UUID) >= 0) return true;
+  if (!state.uuid) return false;
+  if (location.pathname === '/playlists/' + state.uuid) return true;
+  if (location.pathname === '/playlists' && location.search.indexOf('playlistUuid=' + state.uuid) >= 0) return true;
   return false;
 }
 function syncFavPageClass() {
@@ -954,25 +1051,30 @@ function fmtDuration(ms) {
   return m + ':' + (s < 10 ? '0' + s : s);
 }
 function openPlaylistPage() {
+  if (!state.uuid) {
+    resolveKind().then(function () { if (active && state.uuid) openPlaylistPage(); });
+    return;
+  }
+  var href = favHref();
   try {
-    if (api && api.router && typeof api.router.navigate === 'function') { api.router.navigate(FAV_HREF); return; }
+    if (api && api.router && typeof api.router.navigate === 'function') { api.router.navigate(href); return; }
   } catch (e) { warn('openPlaylistPage router', e); }
   try {
     var r = window.next && window.next.router;
-    if (r && typeof r.push === 'function') { r.push(FAV_HREF); return; }
+    if (r && typeof r.push === 'function') { r.push(href); return; }
   } catch (e1) { warn('openPlaylistPage next', e1); }
   try {
     var links = document.querySelectorAll('a[href]');
     for (var i = 0; i < links.length; i++) {
       var a = links[i];
       if (a.closest && a.closest('#psfav-collection')) continue;
-      var href = a.getAttribute('href') || '';
-      if (href.indexOf(PLAYLIST_UUID) < 0) continue;
+      var linkHref = a.getAttribute('href') || '';
+      if (linkHref.indexOf(state.uuid) < 0) continue;
       a.click();
       return;
     }
   } catch (e2) { warn('openPlaylistPage link', e2); }
-  try { window.location.href = FAV_HREF; } catch (e3) {}
+  try { window.location.href = href; } catch (e3) {}
 }
 /* ---- кэш метаданных первых треков: блок заполняется без запроса ---- */
 var META_KEY = 'psstar:meta:v1';
@@ -1029,7 +1131,13 @@ function prefetchBlockMeta(force) {
   if (!state.order.length) return;
   var ids = state.order.slice(0, 8);
   warmCover(state.cover);
-  var missing = ids.slice(0, 8);
+  var missing = [];
+  for (var i = 0; i < ids.length; i++) {
+    var id = String(ids[i]);
+    var m = state.meta[id];
+    if (force || !m || !m.title || !m.coverUri || !m.artists || !m.artists.length || typeof m.explicit !== 'boolean') missing.push(id);
+  }
+  if (!missing.length) return;
   fetchTracksMeta(missing).then(function (metas) {
     if (!active) return;
     (metas || []).forEach(function (t) {
@@ -1124,11 +1232,13 @@ async function psPlayInFavorites(trackId, albumId) {
   var switched = false;
   try { q = await c.getQueue(); } catch (e) { q = null; }
   if (token !== state.playToken) return;
-  if (!queueIsFavorites(q)) {
+  if (!state.kind || !state.uuid) { try { await resolveKind(); } catch (e) {} }
+  if (token !== state.playToken) return;
+  if (!queueIsFavorites(q) && state.kind && state.uid) {
     switched = true;
     try {
       if (typeof c.playPlaylistById === 'function') {
-        await c.playPlaylistById('2014001684:1002', { uuid: PLAYLIST_UUID });
+        await c.playPlaylistById(state.uid + ':' + state.kind, state.uuid ? { uuid: state.uuid } : undefined);
       }
     } catch (e) { warn('playPlaylistById', e); }
     for (var i = 0; i < 24 && token === state.playToken; i++) {
@@ -1344,7 +1454,15 @@ function psfavCloseMenu() {
   psfavMenu = null;
   document.removeEventListener('click', psfavDocClick, true);
   document.removeEventListener('keydown', psfavEsc, true);
-  window.removeEventListener('scroll', psfavCloseMenu, true);
+  window.removeEventListener('scroll', psfavOnScroll, true);
+}
+/* Прокрутка страницы закрывает меню, но прокрутка самого меню или
+   подменю (длинный список плейлистов) — нет. */
+function psfavOnScroll(ev) {
+  if (!psfavMenu) return;
+  var t = ev.target;
+  if (t && t.nodeType === 1 && (psfavMenu.contains(t) || (psfavSubmenu && psfavSubmenu.contains(t)))) return;
+  psfavCloseMenu();
 }
 function psfavDocClick(ev) {
   if (!psfavMenu) return;
@@ -1758,7 +1876,7 @@ function psfavPlaylistEntries(ctx) {
   var seenFav = false;
   list.forEach(function (p) {
     if (String(p.kind) === '3') return;
-    var isFav = String(p.kind) === String(state.kind) || p.playlistUuid === PLAYLIST_UUID;
+    var isFav = String(p.kind) === String(state.kind);
     if (isFav) seenFav = true;
     var checked = isFav ? isSaved(ctx.id) : false;
     entries.push({
@@ -1895,8 +2013,9 @@ function psfavOpenMenu(anchor, ctx) {
     document.addEventListener('click', psfavDocClick, true);
     document.addEventListener('keydown', psfavEsc, true);
     /* Нативное меню закрывается при прокрутке списка — иначе оно «висит»
-       на месте, пока строка-якорь уезжает. */
-    window.addEventListener('scroll', psfavCloseMenu, true);
+       на месте, пока строка-якорь уезжает. Собственная прокрутка меню
+       и подменю его не закрывает. */
+    window.addEventListener('scroll', psfavOnScroll, true);
   }, 0);
 }
 /* Значок 18+ из нативной строки: в шаблоне он может отсутствовать,
@@ -2172,7 +2291,7 @@ function buildCollectionSection(template) {
   if (desc) desc.removeAttribute('id');
   var titleLink = section.querySelector('[data-test-id="BLOCK_HEADER_TITLE"]');
   if (titleLink) {
-    titleLink.setAttribute('href', FAV_HREF);
+    titleLink.setAttribute('href', favHref());
     titleLink.addEventListener('click', function (ev) { ev.preventDefault(); ev.stopPropagation(); openPlaylistPage(); }, true);
   }
   var ol = section.querySelector('[data-test-id="CAROUSEL_WITH_COLUMNS_BLOCK_CAROUSEL"]');
@@ -2184,7 +2303,7 @@ function fillCollectionSection(section, ids) {
   var heading = section.querySelector('h2');
   if (heading) heading.textContent = state.title || PLAYLIST_TITLE;
   var titleLink = section.querySelector('[data-test-id="BLOCK_HEADER_TITLE"]');
-  if (titleLink) titleLink.setAttribute('href', FAV_HREF);
+  if (titleLink) titleLink.setAttribute('href', favHref());
   var desc = section.querySelector('[data-test-id="BLOCK_HEADER_DESCRIPTION"]');
   if (desc) {
     var text = count + ' ' + pluralTracks(count);
