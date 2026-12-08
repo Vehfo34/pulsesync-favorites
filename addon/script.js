@@ -1088,6 +1088,31 @@ function queueHasTrack(q, trackId) {
 function psDelay(ms) {
   return new Promise(function (resolve) { window.setTimeout(resolve, ms); });
 }
+/* После смены контекста (чужой плейлист → «Избранное») приложение иногда
+   оставляет выбранный трек на паузе: playTrackById() меняет текущий трек,
+   но воспроизведение не стартует. Проверяем и дожимаем play(). */
+async function psCurrentIs(c, trackId) {
+  var cur = null;
+  try { cur = c.getCurrentTrack(); } catch (e) { cur = null; }
+  if (cur && typeof cur.then === 'function') {
+    try { cur = await cur; } catch (e) { cur = null; }
+  }
+  return !!(cur && cur.id != null && String(cur.id) === String(trackId));
+}
+async function psEnsurePlaying(c, trackId, token) {
+  for (var i = 0; i < 10 && token === state.playToken; i++) {
+    if (!(await psCurrentIs(c, trackId))) { await psDelay(150); continue; }
+    var playing = null;
+    try { playing = c.isPlaying(); } catch (e) { playing = null; }
+    if (playing && typeof playing.then === 'function') {
+      try { playing = await playing; } catch (e) { playing = null; }
+    }
+    if (playing) { setPlayingState(true); return true; }
+    try { await c.play(); } catch (e) { warn('playAfterSwitch', e); }
+    await psDelay(180);
+  }
+  return false;
+}
 /* Запуск из блока «Избранное» должен идти в контексте плейлиста, иначе
    следующий трек выбирается приложением из чужой очереди. Контекст
    создаём один раз, затем просто переключаем трек внутри него. */
@@ -1096,9 +1121,11 @@ async function psPlayInFavorites(trackId, albumId) {
   if (!c || typeof c.playTrackById !== 'function') return;
   var token = ++state.playToken;
   var q = null;
+  var switched = false;
   try { q = await c.getQueue(); } catch (e) { q = null; }
   if (token !== state.playToken) return;
   if (!queueIsFavorites(q)) {
+    switched = true;
     try {
       if (typeof c.playPlaylistById === 'function') {
         await c.playPlaylistById('2014001684:1002', { uuid: PLAYLIST_UUID });
@@ -1115,6 +1142,7 @@ async function psPlayInFavorites(trackId, albumId) {
     if (queueHasTrack(q, trackId)) await c.playTrackById(String(trackId));
     else if (albumId) await c.playTrackById(String(trackId), { albumId: String(albumId) });
     else await c.playTrackById(String(trackId));
+    if (switched) await psEnsurePlaying(c, trackId, token);
     if (typeof c.refreshPlayerBar === 'function') { try { c.refreshPlayerBar(); } catch (e) {} }
   } catch (e) { warn('playTrackById', e); }
 }
