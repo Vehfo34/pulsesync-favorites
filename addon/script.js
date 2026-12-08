@@ -20,7 +20,7 @@ var sizeGen = 0;
 var warnCount = 0;
 var state = {
   uid: null, token: null, kind: null, uuid: null, revision: 0, ids: {}, order: [], truncated: false, trackCount: 0, cover: null, meta: {}, favBlockBusy: false, title: PLAYLIST_TITLE,
-  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null, lastBlockTry: 0, blockRetry: 0, blockRetryTimer: null, warmed: [], explicitIconTpl: null,
+  currentId: null, lockId: null, lockValue: false, busy: {}, lastReload: 0, lastProbe: 0, rowStarRight: null, rowStarSize: null, lastBlockTry: 0, blockRetry: 0, blockRetryTimer: null, warmed: [], explicitIconTpl: null, downloadedIconTpl: null,
   isPlaying: false, lastPlayProbe: 0, playCls: null, rootStore: null, playToken: 0,
   playlistsCache: null, playlistsLoading: false,
   likesIds: {}, likesOrder: [], likesRevision: 0, likesLoadedAt: 0, likesCount: 0, likesTruncated: false
@@ -835,6 +835,7 @@ var definition = Object.freeze({
     var staleBlock = document.getElementById('psfav-collection');
     if (staleBlock && staleBlock.parentNode) staleBlock.parentNode.removeChild(staleBlock);
     state.favRowTemplate = null;
+    state.downloadedIconTpl = null;
     cleanOldKeys();
     readCreds();
     loadMetaCache();
@@ -2031,6 +2032,49 @@ function explicitIconTemplate() {
   }
   return state.explicitIconTpl;
 }
+/* Значок «трек скачан»: в шаблоне строки для него есть только пустой контейнер,
+   а состояние скачивания хранится в store.slam нативного приложения. */
+function downloadedIconTemplate() {
+  if (state.downloadedIconTpl) return state.downloadedIconTpl;
+  var icons = document.querySelectorAll('[data-test-id="DOWNLOADED_TRACK_ICON"]');
+  for (var i = 0; i < icons.length; i++) {
+    if (icons[i].closest && icons[i].closest('#psfav-collection')) continue;
+    state.downloadedIconTpl = icons[i].cloneNode(true);
+    break;
+  }
+  return state.downloadedIconTpl;
+}
+function makeDownloadedIcon() {
+  var tpl = downloadedIconTemplate();
+  if (tpl) return tpl.cloneNode(true);
+  var svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'psfav-downloaded-icon');
+  svg.setAttribute('focusable', 'false');
+  svg.setAttribute('aria-label', 'Трек скачан');
+  svg.setAttribute('data-test-id', 'DOWNLOADED_TRACK_ICON');
+  svg.setAttribute('aria-hidden', 'false');
+  var use = document.createElementNS(SVG_NS, 'use');
+  use.setAttribute('href', '/icons/sprite.svg#downloaded_xxs');
+  use.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '/icons/sprite.svg#downloaded_xxs');
+  svg.appendChild(use);
+  return svg;
+}
+function isDownloadedId(id) {
+  var store = psfavFindRootStore();
+  var slam = store && store.slam;
+  if (!slam || typeof slam.isTrackDownloaded !== 'function') return null;
+  try { return !!slam.isTrackDownloaded(String(id)); } catch (e) { return null; }
+}
+function applyDownloadedIcon(row, id) {
+  if (!row || !id) return;
+  var wrap = row.querySelector('[class*="CommonControlsBar_downloadIcon"]') || row.querySelector('[class*="downloadIcon"]');
+  var existing = row.querySelector('[data-test-id="DOWNLOADED_TRACK_ICON"]');
+  if (isDownloadedId(id) === true) {
+    if (!existing && wrap) wrap.appendChild(makeDownloadedIcon());
+  } else if (existing && existing.parentNode) {
+    existing.parentNode.removeChild(existing);
+  }
+}
 function fillRow(row, t, sizing) {
   var title = t.title || 'Трек';
   var artists = t.artists || [];
@@ -2117,6 +2161,7 @@ function fillRow(row, t, sizing) {
     var inner = duration.querySelector('span[aria-hidden="true"]');
     if (inner) inner.textContent = fmtDuration(t.durationMs);
   }
+  applyDownloadedIcon(row, t.id);
   var heart = row.querySelector('[data-test-id="LIKE_BUTTON"]');
   if (heart) {
     heart.style.pointerEvents = '';
@@ -2278,6 +2323,13 @@ function applyBlockLikes(section, ids) {
     else { var meta = state.meta[String(id)]; if (meta && typeof meta.liked === 'boolean') paintHeart(heart, meta.liked); }
   }
 }
+function applyBlockDownloads(section) {
+  if (!section) return;
+  var rows = section.querySelectorAll('[data-psfav-row="1"]');
+  for (var i = 0; i < rows.length; i++) {
+    applyDownloadedIcon(rows[i], rows[i].getAttribute('data-pulsesync-track-id'));
+  }
+}
 function buildCollectionSection(template) {
   var section = template.cloneNode(true);
   section.id = 'psfav-collection';
@@ -2325,6 +2377,7 @@ function fillCollectionSection(section, ids) {
   var sig = ids.slice(0, 8).join(',') + '|' + count + '|' + (state.cover || '') + '|' + (state.title || '') + '|' + explicitSig;
   if (section.getAttribute('data-psfav-sig') === sig && section.querySelector('[data-psfav-row="1"]')) {
     applyBlockLikes(section, ids);
+    applyBlockDownloads(section);
     applyPlayingRows();
     return;
   }
@@ -2346,6 +2399,7 @@ function fillCollectionSection(section, ids) {
   }
   finishStars(sizing);
   section.setAttribute('data-psfav-count', String(shown));
+  applyBlockDownloads(section);
   applyPlayingRows();
 }
 /* Место под блок резервируем сразу, в том же кадре, где появилась секция «Мне нравится»:

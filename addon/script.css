@@ -1,4 +1,6 @@
 [data-psstar] svg { display: block; }
+/* Запасной вариант, если в DOM ещё нет нативного значка «скачан» для клонирования. */
+.psfav-downloaded-icon { display: block; width: 20px; height: 20px; fill: currentColor; }
 [data-psstar] span { transition: transform 150ms cubic-bezier(0.2, 0.8, 0.3, 1); }
 [data-psstar]:active span { transform: scale(0.86); }
 [data-psstar] .psstar-fill,
