@@ -1,0 +1,25 @@
+name: release
+on:
+  push:
+    tags:
+      - "v*"
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node tools/check.cjs
+      - name: Build zip
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          cd addon
+          zip -r "../pulsesync-favorites-${VERSION}.zip" .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: pulsesync-favorites-*.zip
+          generate_release_notes: true

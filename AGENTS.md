@@ -8,10 +8,13 @@
 - `addon/script.js` — основной код, один IIFE, ~113 КБ.
 - `addon/script.css` — стили аддона.
 - `addon/metadata.json` — id, версия, точка входа, разрешённые URL.
+- `tools/check.cjs` — проверка аддона без зависимостей.
+- `tools/code-map.cjs` — генератор `docs/CODE_MAP.md`.
 - `tools/reload.cjs` — dev-reload через локальный PulseSync (порт 2007).
-- `docs/` — скриншоты, не код.
-- `README.md` — краткое описание и установка.
-- `CHANGELOG.md` — полная история версий; обновлять при релизе.
+- `docs/ARCHITECTURE.md` — слои и потоки; `docs/CODE_MAP.md` — функции с номерами строк.
+- `.opencode/commands/` — команды `/check`, `/map`, `/review-diff`, `/release`.
+- `.github/workflows/` — проверка на push/PR и релиз по тегу `v*`.
+- `README.md` — краткое описание и установка; `CHANGELOG.md` — история версий.
 
 ## Команды
 
@@ -19,27 +22,35 @@
 git status
 git diff
 git log -1 --oneline
-node --check addon/script.js
-node -e "JSON.parse(require('fs').readFileSync('addon/metadata.json','utf8')); console.log('metadata OK')"
+node tools/check.cjs
+node tools/code-map.cjs
 node tools/reload.cjs "C:\Users\vehfo\Documents\deepseek-harness\default-workspace\ps-favorites-github\addon"
 ```
 
 `reload.cjs` работает, только если запущен dev-сервер PulseSync на `127.0.0.1:2007`.
+В чате доступны `/check` (проверка), `/map` (карта кода), `/review-diff` (ревью), `/release X.Y.Z` (релиз).
 
 ## Проверка
 
-1. `node --check addon/script.js` — синтаксис.
-2. Проверить `addon/metadata.json` и версию.
-3. Перезагрузить аддон в PulseSync, открыть Яндекс Музыку.
-4. Проверить: звезда в плеере/списках, блок «Избранное» в «Коллекции», добавление и снятие трека, запуск из блока.
-5. Проверить, что в консоли нет ошибок, а `localStorage`/токены не логируются.
+1. `node tools/check.cjs` — синтаксис, metadata, версия ↔ CHANGELOG, allowedUrls, отсутствие секретов.
+2. Перезагрузить аддон в PulseSync, открыть Яндекс Музыку.
+3. Проверить: звезда в плеере/списках, блок «Избранное» в «Коллекции», добавление и снятие трека, запуск из блока.
+4. Проверить, что в консоли нет ошибок, а `localStorage`/токены не логируются.
+
+## Готово, если
+
+- `node tools/check.cjs` завершился с `0 fail`.
+- `git diff` просмотрен: нет отладки, секретов и случайных правок.
+- Версия в `metadata.json` совпадает с первым разделом `CHANGELOG.md`.
+- Для правок интерфейса пройден ручной чек-лист из «Проверки».
+- Крупные изменения (больше ~100 строк или рискованный рефакторинг) сделаны в отдельном worktree.
 
 ## Релиз
 
 1. Обновить `version` в `addon/metadata.json` и `CHANGELOG.md`.
-2. `git add -A && git commit -m "..."`; `git push`.
-3. Поставить тег `vX.Y.Z`, запушить тег.
-4. Собрать zip из `addon/` (три файла) и приложить к GitHub Release.
+2. `git add -A && git commit -m "Release X.Y.Z"`; `git push`.
+3. Поставить тег `vX.Y.Z` и запушить его.
+4. GitHub Actions проверит аддон, соберёт zip и создаст Release автоматически. Вручную zip не собирать.
 
 ## Границы
 
@@ -49,6 +60,7 @@ node tools/reload.cjs "C:\Users\vehfo\Documents\deepseek-harness\default-workspa
 - Ходить только в `https://api.music.yandex.net`; внешние серверы не использовать.
 - Сохранять legacy-стиль (ES5-совместимый IIFE, без сборки), если задача не требует иного.
 - Не переписывать README/CHANGELOG и не менять версию без просьбы.
+- Для вопросов по API сначала смотреть reference `yandex-music-api`, потом код.
 
 ## Связано
 
