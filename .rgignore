@@ -1,0 +1,9 @@
+.git/
+docs/
+node_modules/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.zip
+*.log
