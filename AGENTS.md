@@ -8,6 +8,7 @@
 - `addon/script.js` — основной код, один IIFE, ~113 КБ.
 - `addon/script.css` — стили аддона.
 - `addon/metadata.json` — id, версия, точка входа, разрешённые URL.
+- `opencode.json` — ссылки на API Яндекс Музыки и MCP CodeGraph + Codanna (граф, символы, impact).
 - `tools/check.cjs` — проверка аддона без зависимостей.
 - `tools/code-map.cjs` — генератор `docs/CODE_MAP.md`.
 - `tools/reload.cjs` — dev-reload через локальный PulseSync (порт 2007).
@@ -15,6 +16,29 @@
 - `.opencode/commands/` — команды `/check`, `/map`, `/review-diff`, `/release`.
 - `.github/workflows/` — проверка на push/PR и релиз по тегу `v*`.
 - `README.md` — краткое описание и установка; `CHANGELOG.md` — история версий.
+
+## MCP-инструменты
+
+В проекте два локальных MCP-сервера. Имена инструментов в чате — с префиксом сервера:
+
+- `codegraph.codegraph_explore` (`query`) — обзорный поиск по графу: как устроена фича, где символ, что связано. Возвращает граф и исходники.
+- `codanna.find_symbol` (`name`) — точное определение, сигнатура, файл и строки.
+- `codanna.find_callers` (`symbol_id` или имя) — кто вызывает символ.
+- `codanna.get_calls` (`symbol_id` или имя) — что вызывает символ.
+- `codanna.analyze_impact` (`symbol_name`/`symbol_id`, `max_depth`) — что затронет изменение.
+- `codanna.search_symbols` (`query`, `kind`, `limit`) — нечёткий поиск символов.
+- `codanna.search_documents` (`query`) — поиск по документации.
+- `codanna.semantic_search_docs`, `codanna.semantic_search_with_context` — семантический поиск; в этом проекте не работает, пока в коде нет doc-комментариев.
+- `codanna.get_index_info` — статистика индекса.
+
+Правила:
+
+1. Обзорный вопрос — сначала `codegraph.codegraph_explore`, затем точечные `codanna.*`.
+2. Точная сигнатура, вызывающие, impact — `codanna.*`.
+3. Писать ровно один префикс: `codegraph.codegraph_explore`, а не `codegraph.codegraph_codegraph_explore`.
+4. При ошибке имени прочитать подсказку OpenCode и повторить с точным именем.
+5. Не читать `addon/script.js` целиком, если вопрос закрывают MCP-инструменты.
+6. Semantic-поиск не считать рабочим без doc-комментариев.
 
 ## Команды
 

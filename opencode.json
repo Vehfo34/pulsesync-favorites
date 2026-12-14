@@ -5,5 +5,22 @@
       "repository": "MarshalX/yandex-music-api",
       "description": "Документация и схемы API Яндекс Музыки; использовать при вопросах об эндпоинтах и полях ответа"
     }
+  },
+  "mcp": {
+    "timeout": {
+      "startup": 120000
+    },
+    "servers": {
+      "codegraph": {
+        "type": "local",
+        "command": ["codegraph", "serve", "--mcp", "--no-telemetry"],
+        "cwd": "."
+      },
+      "codanna": {
+        "type": "local",
+        "command": ["codanna", "--config", ".codanna/settings.toml", "serve", "--watch"],
+        "cwd": "."
+      }
+    }
   }
 }
